@@ -395,7 +395,7 @@ function Stop-Services {
             $StickyPid = [int](Get-Content -LiteralPath $StickyPidPath -Raw)
             $StickyProcess = Get-Process -Id $StickyPid -ErrorAction SilentlyContinue
             if ($null -ne $StickyProcess -and
-                $StickyProcess.ProcessName -like "verge-mihomo*") {
+                $StickyProcess.ProcessName -in @("verge-mihomo", "omnisearch-mihomo")) {
                 Stop-Process -Id $StickyPid -Force -ErrorAction SilentlyContinue
                 Wait-Process -Id $StickyPid -Timeout 5 -ErrorAction SilentlyContinue
             }

@@ -1,5 +1,5 @@
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from xml.etree import ElementTree
 
@@ -35,6 +35,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
         *,
         client: httpx.AsyncClient | None = None,
         index_fallback: ProviderAdapter | None = None,
+        fallback_proxy_resolver: Callable[[], str | None] | None = None,
     ) -> None:
         # export.arxiv.org is frequently rate-limited on shared exits. Fail fast
         # there and use arXiv's own live search page as the same-source fallback,
@@ -45,6 +46,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
             timeout_seconds=12.0,
             trust_environment_proxy=True,
             max_attempts=1,
+            fallback_proxy_resolver=fallback_proxy_resolver,
         )
         self._index_fallback = index_fallback
 

@@ -2,33 +2,60 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
-import socket
+import logging
 from typing import TYPE_CHECKING, Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import Field, HttpUrl
 
+from omnisearch import __version__
+from omnisearch.apps.mcp.planning_helpers import (
+    AgentDiscoveryResult,
+    AgentPlannedQuery,
+    AgentSubQuestion,
+    _build_agent_plan,
+    _plan_channel_summary,
+    _research_records_with_evidence,
+    build_merged_results_payload,
+    build_research_result_payload,
+    build_research_status_payload,
+    continue_research_task,
+    fetch_urls_batch,
+    list_sources_payload,
+    run_search_batch,
+    schedule_worker_task,
+    start_research_task,
+)
 from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
-from omnisearch.domain.enums import Channel, ResearchStatus, SourceCategory
-from omnisearch.domain.models import ResearchBudget, ResearchCreate, SearchResult, StrictModel
-from omnisearch.services.search import MultiSourceSearchService, QuickSearchCommand
+from omnisearch.domain.enums import Channel, ResearchStatus
+from omnisearch.domain.models import SearchResult
+from omnisearch.services.search import QuickSearchCommand
 
 if TYPE_CHECKING:
-    from omnisearch.core.planning import ResearchPlan
     from omnisearch.runtime import OmniRuntime
+
+__all__ = [
+    "AgentDiscoveryResult",
+    "AgentPlannedQuery",
+    "AgentSubQuestion",
+    "_build_agent_plan",
+    "_plan_channel_summary",
+    "_research_records_with_evidence",
+    "mcp",
+    "run",
+    "runtime",
+]
 
 mcp = MCPServer(
     "OmniSearch",
     description="Agent-first multilingual, multi-source research and acquisition engine",
-    version="0.1.0",
+    version=__version__,
     instructions=(
         "Use search for a fast lookup. For complex questions, the calling Agent must decompose "
         "the problem, create multilingual queries, and call research_start. Research plans use "
         "both API providers and direct browser search by default. When the Agent runtime has its "
-        "own web search, run both discovery paths and use merge_search_results before synthesis. "
-        "Poll research_status, retrieve "
+        "own web search or built-in browser, run those discovery paths alongside OmniSearch and "
+        "use merge_search_results before synthesis. Poll research_status, retrieve "
         "research_get_result and get_evidence, then synthesize a cited answer with conflicts and "
         "unresolved gaps; never dump raw search results as the final answer."
     ),
@@ -36,121 +63,6 @@ mcp = MCPServer(
 
 _runtime: OmniRuntime | None = None
 _background_tasks: set[asyncio.Task[Any]] = set()
-
-
-class AgentSubQuestion(StrictModel):
-    key: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
-    objective: str = Field(min_length=3, max_length=1000)
-    categories: set[SourceCategory] = Field(default_factory=lambda: {SourceCategory.WEB})
-    evidence_requirements: list[str] = Field(default_factory=list)
-    depends_on: list[str] = Field(default_factory=list)
-
-
-class AgentPlannedQuery(StrictModel):
-    sub_question_key: str
-    language: str = Field(min_length=2, max_length=35)
-    query: str = Field(min_length=1, max_length=2000)
-    sources: list[str] = Field(min_length=1)
-    purpose: str = Field(default="agent-supplied research query", max_length=1000)
-
-
-class AgentDiscoveryResult(StrictModel):
-    """One flattened discovery from OmniSearch or the calling Agent's web search."""
-
-    discovery_path: str = Field(pattern=r"^(omnisearch|agent_builtin)$")
-    source_id: str = Field(min_length=1, max_length=120)
-    title: str = Field(min_length=1, max_length=2000)
-    url: HttpUrl
-    query: str | None = Field(default=None, max_length=2000)
-    snippet: str | None = None
-    result_type: str = Field(default="web", min_length=1, max_length=80)
-    language: str | None = Field(default=None, max_length=35)
-    external_identifiers: dict[str, str] = Field(default_factory=dict)
-
-
-def _build_agent_plan(
-    engine: OmniRuntime,
-    question: str,
-    original_language: str,
-    budget: ResearchBudget,
-    sub_questions: list[AgentSubQuestion],
-    queries: list[AgentPlannedQuery],
-) -> ResearchPlan:
-    from omnisearch.core.planning import PlannedQuery, PlannedSubQuestion, ResearchPlan
-
-    if not sub_questions or not queries:
-        raise ValueError("agent-supplied planning requires both sub_questions and queries")
-    if len(sub_questions) > budget.max_sub_questions:
-        raise ValueError("agent plan exceeds max_sub_questions")
-    if len(queries) > budget.max_queries:
-        raise ValueError("agent plan exceeds max_queries")
-    keys = [item.key for item in sub_questions]
-    if len(keys) != len(set(keys)):
-        raise ValueError("agent sub-question keys must be unique")
-    key_ids = {key: uuid4() for key in keys}
-    known = set(key_ids)
-    for item in sub_questions:
-        unknown = set(item.depends_on) - known
-        if unknown:
-            raise ValueError(f"unknown sub-question dependencies: {sorted(unknown)}")
-        if item.key in item.depends_on:
-            raise ValueError(f"sub-question cannot depend on itself: {item.key}")
-    query_keys = {item.sub_question_key for item in queries}
-    unknown_query_keys = query_keys - known
-    if unknown_query_keys:
-        raise ValueError(f"queries reference unknown sub-questions: {sorted(unknown_query_keys)}")
-    missing_queries = known - query_keys
-    if missing_queries:
-        raise ValueError(f"sub-questions without queries: {sorted(missing_queries)}")
-    requested_sources = {source for query in queries for source in query.sources}
-    unknown_sources = requested_sources - engine.search.available_sources
-    if unknown_sources:
-        raise ValueError(f"unknown search sources: {sorted(unknown_sources)}")
-    unconfigured_sources = requested_sources - engine.search.configured_sources
-    if unconfigured_sources:
-        raise ValueError(f"search sources are not configured: {sorted(unconfigured_sources)}")
-    language = (
-        original_language
-        if original_language != "auto"
-        else engine.research.planner.analyzer.detect_language(question)
-    )
-    plan = ResearchPlan(
-        question=question,
-        original_language=language,
-        budget=budget,
-        sub_questions=[
-            PlannedSubQuestion(
-                id=key_ids[item.key],
-                objective=item.objective,
-                categories=item.categories,
-                evidence_requirements=item.evidence_requirements,
-                depends_on=[key_ids[key] for key in item.depends_on],
-            )
-            for item in sub_questions
-        ],
-        queries=[
-            PlannedQuery(
-                sub_question_id=key_ids[item.sub_question_key],
-                language=item.language,
-                query=item.query,
-                sources=list(dict.fromkeys(item.sources)),
-                purpose=item.purpose,
-            )
-            for item in queries
-        ],
-    )
-    return engine.research.planner.ensure_dual_channel(plan)
-
-
-def _plan_channel_summary(engine: OmniRuntime, plan: ResearchPlan) -> dict[str, list[str]]:
-    summary = {"api": [], "browser": []}
-    for source in dict.fromkeys(
-        source for query in plan.queries for source in query.sources
-    ):
-        channel = engine.search.source_channels.get(source)
-        if channel is not None:
-            summary[channel.value].append(source)
-    return summary
 
 
 def runtime() -> OmniRuntime:
@@ -163,44 +75,7 @@ def runtime() -> OmniRuntime:
 
 
 def _schedule_worker() -> None:
-    from omnisearch.workers.research_worker import ResearchWorker
-
-    engine = runtime()
-    worker = ResearchWorker(
-        f"{socket.gethostname()}-{os.getpid()}",
-        engine.jobs,
-        engine.research,
-        engine.repository,
-    )
-    background = asyncio.create_task(worker.run_once())
-    _background_tasks.add(background)
-    background.add_done_callback(_background_tasks.discard)
-
-
-def _research_records_with_evidence(
-    engine: OmniRuntime, research_id: UUID, limit: int
-) -> list[dict[str, Any]]:
-    evaluator = EvidenceEvaluator()
-    documents = engine.documents.evidence_for_research(research_id)
-    enriched: list[dict[str, Any]] = []
-    for record in engine.repository.result_records(research_id, limit):
-        document = documents.get(record["result_id"])
-        assessment = evaluator.evaluate(
-            EvidenceItem(
-                source_id=record["source_id"],
-                result_type=record["result_type"],
-                url=record["url"],
-                content_length=document["content_length"] if document else 0,
-            )
-        )
-        enriched.append(
-            {
-                **record,
-                "document": document,
-                "evidence_assessment": assessment.model_dump(mode="json"),
-            }
-        )
-    return enriched
+    schedule_worker_task(runtime(), _background_tasks)
 
 
 @mcp.tool(description="Run a fast parallel search across selected real sources.")
@@ -228,24 +103,13 @@ async def search_batch(
     language: str | None = None,
     max_results_per_source: int = 10,
 ) -> list[dict[str, Any]]:
-    if not 1 <= len(queries) <= 50:
-        raise ValueError("queries must contain between 1 and 50 items")
-    selected = sources or ["google", "duckduckgo", "github", "arxiv", "crossref", "openalex"]
-    semaphore = asyncio.Semaphore(6)
-
-    async def run_query(query: str) -> dict[str, Any]:
-        async with semaphore:
-            response = await runtime().search.search(
-                QuickSearchCommand(
-                    query=query,
-                    sources=selected,
-                    language=language,
-                    max_results_per_source=max_results_per_source,
-                )
-            )
-            return response.model_dump(mode="json")
-
-    return await asyncio.gather(*(run_query(query) for query in queries))
+    return await run_search_batch(
+        runtime(),
+        queries,
+        sources=sources,
+        language=language,
+        max_results_per_source=max_results_per_source,
+    )
 
 
 @mcp.tool(description="Search an explicit subset of registered sources.")
@@ -262,8 +126,9 @@ async def search_sources(
 
 @mcp.tool(
     description=(
-        "Merge flattened OmniSearch and Agent built-in web-search discoveries. Deduplicates by "
-        "stable identifiers and canonical URL while preserving every discovery path and query."
+        "Merge flattened OmniSearch, Agent built-in web-search, and Agent built-in browser "
+        "discoveries. Deduplicates by stable identifiers and canonical URL while preserving "
+        "every discovery path and query."
     )
 )
 def merge_search_results(results: list[AgentDiscoveryResult]) -> dict[str, Any]:
@@ -287,43 +152,14 @@ def merge_search_results(results: list[AgentDiscoveryResult]) -> dict[str, Any]:
         )
         for item in results
     ]
-    merged = MultiSourceSearchService.merge_records(records)
-    return {
-        "input_count": len(records),
-        "unique_count": len(merged),
-        "duplicates_removed": len(records) - len(merged),
-        "results": [
-            {
-                "canonical_key": item.canonical_key,
-                "primary": item.primary.model_dump(mode="json"),
-                "occurrences": [record.model_dump(mode="json") for record in item.occurrences],
-                "discovery_paths": list(
-                    dict.fromkeys(
-                        str(record.raw_payload.get("discovery_path", "unknown"))
-                        for record in item.occurrences
-                    )
-                ),
-                "queries": list(
-                    dict.fromkeys(
-                        str(record.raw_payload["query"])
-                        for record in item.occurrences
-                        if record.raw_payload.get("query")
-                    )
-                ),
-            }
-            for item in merged
-        ],
-        "agent_next_action": (
-            "Review only high-confidence semantic/title near-duplicates that remain, then "
-            "synthesize the answer without counting repeated discovery of one document as "
-            "independent evidence."
-        ),
-    }
+    return build_merged_results_payload(records)
 
 
 @mcp.tool(
     description=(
-        "Create a multilingual research task. The plan is forced to cover both real APIs and "
+        "Create a multilingual research task. When supplying custom queries, pass exact configured "
+        "source IDs from omnisearch://sources/catalog (such as google, duckduckgo, github, arxiv), "
+        "not generic labels like web or browser. The plan is forced to cover both real APIs and "
         "direct browser search; after completion the calling Agent must synthesize the evidence."
     )
 )
@@ -336,73 +172,22 @@ async def research_start(
     sub_questions: list[AgentSubQuestion] | None = None,
     queries: list[AgentPlannedQuery] | None = None,
 ) -> dict[str, Any]:
-    engine = runtime()
-    if (sub_questions is None) != (queries is None):
-        raise ValueError("provide both sub_questions and queries, or neither")
-    budget = ResearchBudget(
+    return await start_research_task(
+        runtime(),
+        question=question,
+        original_language=original_language,
         max_rounds=max_rounds,
         max_queries=max_queries,
         max_pages_to_fetch=max_pages_to_fetch,
+        sub_questions=sub_questions,
+        queries=queries,
+        schedule_worker=_schedule_worker,
     )
-    task = engine.coordinator.create(
-        ResearchCreate(
-            question=question,
-            original_language=original_language,
-            budget=budget,
-        )
-    )
-    planning_mode = "heuristic_fallback"
-    if sub_questions is not None and queries is not None:
-        plan = _build_agent_plan(
-            engine,
-            question,
-            original_language,
-            budget,
-            sub_questions,
-            queries,
-        )
-        engine.repository.apply_plan(task.id, plan)
-        planning_mode = "agent_supplied"
-    else:
-        plan = await engine.research.planner.plan_async(question, budget)
-        engine.repository.apply_plan(task.id, plan)
-    job_id = engine.jobs.enqueue(
-        "research.execute",
-        {"research_id": str(task.id)},
-        idempotency_key=f"research.execute:{task.id}",
-    )
-    _schedule_worker()
-    return {
-        "research_id": str(task.id),
-        "job_id": str(job_id),
-        "status": "scheduled",
-        "planning_mode": planning_mode,
-        "sub_questions_count": len(plan.sub_questions),
-        "queries_count": len(plan.queries),
-        "channel_strategy": "required_dual_channel",
-        "channel_sources": _plan_channel_summary(engine, plan),
-        "agent_next_action": (
-            "Poll research_status until completed/partial, retrieve research_get_result and "
-            "get_evidence, then answer the user with cited synthesis, conflicts and open gaps."
-        ),
-    }
 
 
 @mcp.tool(description="Continue a partially completed persisted research task.")
 async def research_continue(research_id: str) -> dict[str, Any]:
-    engine = runtime()
-    identifier = UUID(research_id)
-    task = engine.coordinator.get(identifier)
-    if task.status.value != "partial":
-        raise ValueError("only a partial research task can be continued")
-    event_count = len(engine.coordinator.events(identifier))
-    job_id = engine.jobs.enqueue(
-        "research.execute",
-        {"research_id": research_id},
-        idempotency_key=f"research.continue:{research_id}:{event_count}",
-    )
-    _schedule_worker()
-    return {"research_id": research_id, "job_id": str(job_id), "status": "scheduled"}
+    return continue_research_task(runtime(), research_id, _schedule_worker)
 
 
 @mcp.tool(description="Cancel a queued or running research task and stop new provider work.")
@@ -419,19 +204,8 @@ def research_cancel(research_id: str) -> dict[str, Any]:
 
 @mcp.tool(description="Inspect persisted research state, coverage summary and events.")
 async def research_status(research_id: str) -> dict[str, Any]:
-    engine = runtime()
     _schedule_worker()
-    identifier = UUID(research_id)
-    task = engine.coordinator.get(identifier)
-    return {
-        "task": task.model_dump(mode="json"),
-        "search_summary": engine.repository.search_summary(identifier),
-        "query_progress": engine.repository.query_progress(identifier),
-        "coverage_matrix": engine.repository.coverage_matrix(identifier),
-        "events": [
-            event.model_dump(mode="json") for event in engine.coordinator.events(identifier)
-        ],
-    }
+    return build_research_status_payload(runtime(), research_id)
 
 
 @mcp.tool(
@@ -441,43 +215,7 @@ async def research_status(research_id: str) -> dict[str, Any]:
     )
 )
 def research_get_result(research_id: str, limit: int = 100) -> dict[str, Any]:
-    engine = runtime()
-    identifier = UUID(research_id)
-    task = engine.coordinator.get(identifier)
-    merged_event = next(
-        (
-            event
-            for event in reversed(engine.coordinator.events(identifier))
-            if event.event_type == "RESULTS_MERGED"
-        ),
-        None,
-    )
-    return {
-        "research_id": research_id,
-        "status": task.status.value,
-        "summary": engine.repository.search_summary(identifier),
-        "query_progress": engine.repository.query_progress(identifier),
-        "coverage_matrix": engine.repository.coverage_matrix(identifier),
-        "quality": (
-            {
-                "gate_passed": merged_event.payload.get("quality_gate_passed"),
-                "issues": merged_event.payload.get("quality_issues", []),
-            }
-            if merged_event
-            else None
-        ),
-        "retrieval_failures": (
-            merged_event.payload.get("source_failure_breakdown", []) if merged_event else []
-        ),
-        "acquisition_failures": (
-            merged_event.payload.get("acquisition_failure_details", []) if merged_event else []
-        ),
-        "results": _research_records_with_evidence(engine, identifier, limit),
-        "agent_next_action": (
-            "Synthesize a direct answer for the user from these records; cite supporting sources, "
-            "state material conflicts, and identify unresolved gaps."
-        ),
-    }
+    return build_research_result_payload(runtime(), research_id, limit)
 
 
 @mcp.tool(description="Rate a research task's result sources from E1 to E5.")
@@ -550,33 +288,12 @@ async def fetch_batch(
     use_browser_fallback: bool = True,
     solve_cloudflare: bool = True,
 ) -> list[dict[str, Any]]:
-    from omnisearch.services.acquisition import AcquisitionRequest
-
-    if not 1 <= len(urls) <= 50:
-        raise ValueError("urls must contain between 1 and 50 items")
-    engine = runtime()
-    semaphore = asyncio.Semaphore(4)
-
-    async def fetch_one(url: str) -> dict[str, Any]:
-        async with semaphore:
-            try:
-                document = await engine.acquisition.fetch(
-                    AcquisitionRequest(
-                        url=url,
-                        use_browser_fallback=use_browser_fallback,
-                        solve_cloudflare=solve_cloudflare,
-                    )
-                )
-                stored = engine.documents.store(document)
-                return {
-                    "url": url,
-                    "document": document.model_dump(mode="json"),
-                    "stored": stored.model_dump(mode="json"),
-                }
-            except Exception as error:
-                return {"url": url, "error": f"{type(error).__name__}: {error}"}
-
-    return await asyncio.gather(*(fetch_one(url) for url in urls))
+    return await fetch_urls_batch(
+        runtime(),
+        urls,
+        use_browser_fallback=use_browser_fallback,
+        solve_cloudflare=solve_cloudflare,
+    )
 
 
 @mcp.tool(
@@ -634,28 +351,7 @@ def search_documents(
 
 @mcp.tool(description="List search sources, adapter reliability classes and live availability.")
 async def list_sources() -> list[dict[str, Any]]:
-    engine = runtime()
-    health = await engine.search.health()
-    health_by_source = {item.source_id: item for item in health}
-    records: list[dict[str, Any]] = []
-    for source in engine.sources.list():
-        record = source.model_dump(mode="json")
-        live = health_by_source.get(source.source_id)
-        record["runtime"] = (
-            live.model_dump(mode="json")
-            if live is not None
-            else {
-                "source_id": source.source_id,
-                "configured": False,
-                "healthy": False,
-                "status": "not_registered",
-            }
-        )
-        record["auto_selectable"] = bool(
-            live is not None and live.configured and live.healthy
-        )
-        records.append(record)
-    return records
+    return await list_sources_payload(runtime())
 
 
 @mcp.tool(description="Report runtime configuration and health for active source adapters.")
@@ -674,7 +370,11 @@ def get_provider_diagnostics(hours: int = 24, limit: int = 100) -> dict[str, Any
         raise ValueError("hours must be between 1 and 2160")
     if not 1 <= limit <= 500:
         raise ValueError("limit must be between 1 and 500")
-    return runtime().provider_telemetry.report(hours=hours, limit=limit)
+    engine = runtime()
+    return {
+        **engine.provider_telemetry.report(hours=hours, limit=limit),
+        "runtime": engine.runtime_diagnostics(),
+    }
 
 
 def run() -> None:
@@ -683,16 +383,22 @@ def run() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8010)
     args = parser.parse_args()
-    if args.transport == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        mcp.run(
-            transport="streamable-http",
-            host=args.host,
-            port=args.port,
-            stateless_http=True,
-            json_response=True,
-        )
+    try:
+        if args.transport == "stdio":
+            mcp.run(transport="stdio")
+        else:
+            # Stateless HTTP logs "Terminating session: None" at INFO on every call.
+            logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
+            mcp.run(
+                transport="streamable-http",
+                host=args.host,
+                port=args.port,
+                stateless_http=True,
+                json_response=True,
+            )
+    finally:
+        if _runtime is not None:
+            _runtime.close()
 
 
 if __name__ == "__main__":

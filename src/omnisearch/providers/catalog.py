@@ -70,6 +70,7 @@ def default_sources() -> list[SourceDefinition]:
     web = SourceCategory.WEB
     academic = SourceCategory.ACADEMIC
     code = SourceCategory.CODE
+    documentation = SourceCategory.DOCUMENTATION
     community = SourceCategory.COMMUNITY
     patent = SourceCategory.PATENT
     return [
@@ -501,6 +502,40 @@ def default_sources() -> list[SourceDefinition]:
                 Channel.API,
                 backend="atproto_public_api",
                 capabilities={"post", "author", "conversation"},
+            ),
+        ),
+        _source(
+            "wikipedia",
+            "Wikipedia",
+            documentation,
+            SourceRole.PRIMARY_INDEX,
+            1,
+            _adapter(
+                "wikipedia",
+                "wikipedia_api",
+                documentation,
+                Channel.API,
+                backend="wikipedia_action_api",
+                capabilities={"documentation", "encyclopedia", "reference", "multilingual"},
+                concurrency=3,
+                reliability=AdapterReliability.PUBLIC_API,
+            ),
+        ),
+        _source(
+            "mdn",
+            "MDN Web Docs",
+            documentation,
+            SourceRole.PRIMARY_INDEX,
+            1,
+            _adapter(
+                "mdn",
+                "mdn_api",
+                documentation,
+                Channel.API,
+                backend="mdn_search_api",
+                capabilities={"documentation", "reference", "web_standards", "api_docs"},
+                concurrency=3,
+                reliability=AdapterReliability.PUBLIC_API,
             ),
         ),
         _source(

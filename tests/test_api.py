@@ -62,3 +62,34 @@ def test_api_key_protects_non_health_routes(tmp_path, monkeypatch) -> None:
         )
         assert response.status_code == 200
     get_settings.cache_clear()
+
+
+def test_api_diagnostics_alias_and_maintenance_endpoint(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv(
+        "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'diag.db').as_posix()}"
+    )
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    from omnisearch.config import get_settings
+
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        aliased = client.get("/v1/sources/google_browser")
+        assert aliased.status_code == 200
+        assert aliased.json()["source_id"] == "google"
+
+        diagnostics = client.get("/v1/provider-diagnostics")
+        assert diagnostics.status_code == 200
+        runtime_info = diagnostics.json()["runtime"]
+        assert "browser_pools" in runtime_info
+        assert "sticky_proxy" in runtime_info
+        assert "doh_cache" in runtime_info
+        assert "chrome_profiles" in runtime_info
+
+        maint = client.post("/v1/maintenance")
+        assert maint.status_code == 200
+        assert set(maint.json()) == {
+            "orphan_drafts_removed",
+            "provider_attempts_pruned",
+            "chrome_profiles_removed",
+        }
+    get_settings.cache_clear()

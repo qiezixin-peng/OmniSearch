@@ -2,10 +2,62 @@
 
 本项目的公开版本变更记录保存在此文件。
 
-## Unreleased
+## 0.2.0 — 2026-11-27
 
 ### Changed
 
+- 全面架构模块化、文档源扩展、别名归一化与运维自治理增强：
+  1. **私有粘性代理防死锁与并行测速恢复**：移除无用 `rule-providers` 与多余 `lazy: false` 代理组，
+     仅保留 `OmniSearch-Egress` 控制出口并锁定 `proxy-server-nameserver` 为直连 IP DNS
+     （`223.5.5.5`、`119.29.29.29`），保留原有 Fake-IP 远端解析行为并消除启动后台探测风暴；
+     拆分配置生成至 `sticky_proxy_config.py` 并新增 `diagnostics()`；`_rotate_unlocked`
+     通过 Mihomo `/group/.../delay` 并行测速优先切换低延迟可用节点，`ensure()` 在控制器存活
+     时优先无损切换路由而非直接重启进程。
+  2. **浏览器引擎拆分与 Google SERP/跳转深度调优**：将 `search_engines.py` 拆分为 `base.py`、`google.py`、
+     `duckduckgo.py`、`brave.py`、`social.py`、`academic.py`（保留兼容导出）；为 Google
+     搜索补齐摘要提取（`div.VwiC3b` / 真实 SERP `N54PNb` 同级非标题容器兜底）与
+     `role="heading"` 卡片识别，支持乱序 `<meta refresh>` 多跳 `/goto?` 解析与 `Semaphore(3)`
+     单客户端复用（消除 7/9 链接丢弃），并将 `_managed_profile_dir()` 移出单次抓取超时预算；
+     向 Brave、Reddit、YouTube、X、Google Scholar 与 Google Patents 统一推广
+     `disable_resources=True`、等待选择器与私有代理绑定。
+  3. **文档检索源与别名归一化**：新增 `WikipediaAdapter`（`wikipedia`）与 `MdnDocsAdapter`
+     （`mdn`）并注册到 `SourceCategory.DOCUMENTATION`，`SourceRegistry.select` 在无直属文档源
+     时自动回退至 `WEB`；新增 `aliases.py`（将 `google_browser`/`ddgs`/`gh`/`wiki` 等常见别名
+     归一化），并接入快速搜索、MCP 规划校验与 `/v1/sources/{source_id}`。
+  4. **超大模块治理、运行期诊断与定期 GC**：拆分 `scrapling_options.py`、`camoufox.py`、
+     `search_models.py` 与 `apps/mcp/planning_helpers.py`；为浏览器池与 DoH 缓存增加统计并在
+     `/v1/provider-diagnostics` 与 `get_provider_diagnostics` 中透出 `runtime` 状态；新增
+     `RuntimeMaintenanceService`（支持 Worker 每 6 小时自动执行及 `POST /v1/maintenance`
+     按需清理孤立 `draft`、过期 `provider_attempts` 与闲置 `chrome-profile` 目录）。
+- 代理出口控制、搜索通道与安全校验全链路修复：
+  1. `StickyProxyManager` 同步复制 `proxy_providers` 与 `ruleset` 目录，生成独立的
+     `OmniSearch-Egress` 选择器组与强制 `MATCH,OmniSearch-Egress` 回环规则，消除 `fswatch`
+     缺目录报错并使节点轮换真正作用于搜索流量，同时将死节点探测窗口从 6 个扩至 12 个。
+  2. 浏览器搜索引擎优化：Google/DuckDuckGo 启用 `disable_resources=True`、补充结果等待选择器与
+     缩短就绪等待；Google 支持从 `ping` 属性及经由私有代理（`follow_redirects=False` +
+     Meta/HTML/JS 跳转提取）解析 `/goto?...` 重定向，不再大规模丢弃有效结果；DuckDuckGo 将
+     Lite HTTP `202` 识别为限流挑战并轮换出口，托管浏览器超时调优至 `10s`，所有托管搜索在
+     `curl: (35)` / 连接关闭等传输错误时自动触发节点轮换。
+  3. 修复 `SearchPlanner._query_for` 缺少 `SourceCategory.DOCUMENTATION` 导致的 `KeyError`，
+     并在 MCP `research_start` 中先完成方案与来源名校验再持久化任务，避免产生孤立 `draft`
+     垃圾记录，同时在报错中列出有效来源 ID。
+  4. `validate_public_url` 优先使用国内直连可达 DoH 端点（`dns.alidns.com`、`doh.pub`，4 秒
+     超时与 300 秒 TTL 缓存）验证 Clash Fake-IP，并将非法 URL 端口统一映射为 `UnsafeUrlError`。
+  5. `MultiSourceSearchService` 将瞬时 `NETWORK_ERROR`/`TIMEOUT` 熔断阈值提高至连续 4 次
+     （30 秒冷却），`HttpProvider` 与 `GitHubSearchAdapter`/`ArxivAdapter` 支持在直连/系统代理
+     网络失败时经私有粘性代理回退重试一次。
+- 浏览器通道稳定性与性能大幅优化：修复 `PatchrightFetcher` 在显式代理与 `bypass_system_proxy`
+  同时启用时传入 `--no-proxy-server` 导致 DuckDuckGo 托管浏览器直连超时的冲突，并为
+  `PatchrightFetcher` 与 `ScraplingFetcher` 增加按配置目录与出口路由隔离的长驻浏览器会话池
+  （空闲自动回收、异常自动驱逐、关闭统一清理）；同时在无头模式下剔除 `ScraplingFetcher` 默认
+  携带的高危 GPU/合成器开关（`--ignore-gpu-blocklist`、`--run-all-compositor-stages-before-draw`、
+  `--disable-layer-tree-host-memory-pressure` 等）并默认启用 `--disable-gpu` 与
+  `device_scale_factor=1`，每次池化抓取后主动关闭标签页，为两个浏览器池增加后台定时空闲回收，
+  并在 Worker 退出时调用异步关闭释放运行期浏览器资源；区分 Google/DuckDuckGo 合法“0 结果页”与真实
+  解析失败，补全 `TimeoutError` 失败描述与 `TIMEOUT` 分类，并关闭 Google/DuckDuckGo 上不必要的
+  Cloudflare 求解开销；`StickyProxyManager` 取消 `"TAGSS"` 硬编码并支持并发在途请求租约等待与
+  短时旋转合并，避免并发浏览器通道互切出口；同步支持 Antigravity `SessionStart` 钩子与
+  `merge_search_results` 的 `agent_browser` 发现路径，并抑制无状态 HTTP MCP 的冗余会话终止日志。
 - Google、DuckDuckGo 浏览器入口将持久会话绑定到稳定代理出口，出口被限制后按来源隔离
   6 小时并切换到独立浏览器资料目录，避免新出口继承旧出口的受限 Cookie；DuckDuckGo
   回退链改为 Lite 一次加托管浏览器两次，不再重复撞击受限 Lite 端点。来源节流改为从

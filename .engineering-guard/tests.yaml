@@ -1,0 +1,253 @@
+schema_version: 1
+
+suites:
+  lint:
+    framework: command
+    command:
+      executable: .venv/Scripts/ruff.exe
+      args:
+        - check
+        - src
+        - tests
+      cwd: .
+      timeout: 2m
+      environment_allowlist:
+        - CI
+    covers:
+      - foundation
+      - models
+      - fetchers
+      - providers
+      - research_engine
+      - workers
+      - runtime
+      - quality
+      - hooks
+      - apps
+    level: static
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_foundation:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/security
+        - tests/extractors
+        - tests/network
+        - tests/test_state_machine.py
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - foundation
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_fetchers:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/fetchers
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - fetchers
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_providers:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/providers
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - providers
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_engine:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/evidence
+        - tests/planning
+        - tests/services
+        - tests/storage
+        - tests/test_documents.py
+        - tests/test_repository.py
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - models
+      - research_engine
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_workers_hooks_quality:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/workers
+        - tests/hooks
+        - tests/quality
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - workers
+      - hooks
+      - quality
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  integration_apps:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/test_api.py
+        - tests/test_mcp.py
+        - tests/test_startup.py
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+    covers:
+      - runtime
+      - apps
+    level: integration
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  security_url_validation:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/security/test_url_validation.py
+      cwd: .
+      timeout: 3m
+      environment_allowlist:
+        - CI
+    covers:
+      - foundation
+      - fetchers
+      - research_engine
+    level: security
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+regressions:
+  - id: browser-gpu-and-idle-reaper
+    suite: unit_fetchers
+    description: Ensure headless browser GPU flag sanitization, post-fetch page cleanup, and active idle reaping remain intact
+    trigger_paths:
+      - src/omnisearch/fetchers/**
+      - src/omnisearch/config.py
+      - src/omnisearch/runtime.py

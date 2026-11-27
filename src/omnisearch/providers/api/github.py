@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 import httpx
 
@@ -13,7 +13,11 @@ class GitHubSearchAdapter(HttpProvider, ProviderAdapter):
     min_interval_seconds = 6.5
 
     def __init__(
-        self, *, client: httpx.AsyncClient | None = None, token: str | None = None
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        token: str | None = None,
+        fallback_proxy_resolver: Callable[[], str | None] | None = None,
     ) -> None:
         # Two bounded attempts fit inside SearchService's 20 second API
         # budget. Respect the user's automatically changing Windows proxy;
@@ -24,6 +28,7 @@ class GitHubSearchAdapter(HttpProvider, ProviderAdapter):
             timeout_seconds=8.0,
             trust_environment_proxy=True,
             max_attempts=2,
+            fallback_proxy_resolver=fallback_proxy_resolver,
         )
         self.token = token
 

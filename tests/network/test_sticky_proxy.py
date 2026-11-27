@@ -71,6 +71,35 @@ def test_ensure_rotates_away_from_dead_initial_route(tmp_path: Path, monkeypatch
     assert rotations == [True]
 
 
+def test_start_uses_private_executable_name_to_avoid_clash_verge_collision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "verge-mihomo.exe"
+    source.write_bytes(b"mihomo-binary")
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=tmp_path / "clash",
+        mihomo_executable=source,
+    )
+    manager.runtime_dir.mkdir(parents=True)
+    (manager.runtime_dir / "config.yaml").write_text("rules: []\n", encoding="utf-8")
+    launched: list[list[str]] = []
+
+    class Process:
+        pid = 1234
+
+    def fake_popen(command, **_kwargs):
+        launched.append(command)
+        return Process()
+
+    monkeypatch.setattr("omnisearch.network.sticky_proxy.subprocess.Popen", fake_popen)
+
+    manager._start()
+
+    assert Path(launched[0][0]).name == "omnisearch-mihomo.exe"
+    assert (manager.runtime_dir / "omnisearch-mihomo.exe").read_bytes() == b"mihomo-binary"
+
+
 def test_provider_challenge_quarantine_is_persistent_and_scoped(tmp_path: Path) -> None:
     manager = StickyProxyManager(
         runtime_dir=tmp_path / "runtime",
@@ -86,3 +115,278 @@ def test_provider_challenge_quarantine_is_persistent_and_scoped(tmp_path: Path) 
     quarantine = manager.runtime_dir / "route-quarantine.json"
     assert quarantine.is_file()
     assert quarantine.stat().st_mtime <= time()
+
+
+def test_selector_discovery_works_without_hardcoded_tagss_name(tmp_path: Path) -> None:
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=tmp_path / "clash",
+        mihomo_executable=tmp_path / "mihomo.exe",
+    )
+    proxies = {
+        "GLOBAL": {"type": "Selector", "all": ["DIRECT", "Proxy"]},
+        "Auto": {"type": "URLTest", "all": ["hk-1", "jp-1"]},
+        "节点选择": {"type": "Selector", "all": ["hk-1", "jp-1", "剩余流量: 99GB"]},
+        "hk-1": {"type": "Shadowsocks"},
+        "jp-1": {"type": "Trojan"},
+    }
+
+    assert manager._pick_selector_group(proxies) == "节点选择"
+
+
+def test_rotate_waits_for_active_route_lease_and_coalesces_bursts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    import time as time_module
+
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=tmp_path / "clash",
+        mihomo_executable=tmp_path / "mihomo.exe",
+        min_rotate_interval_seconds=10.0,
+        rotate_wait_idle_seconds=2.0,
+    )
+    rotations: list[str] = []
+    monkeypatch.setattr(manager, "ensure", lambda: None)
+    monkeypatch.setattr(manager, "current_route", lambda: "node-b")
+    monkeypatch.setattr(
+        manager,
+        "_rotate_unlocked",
+        lambda reason="": rotations.append(reason) or "node-b",
+    )
+
+    events: list[str] = []
+
+    def holder() -> None:
+        with manager.use_route():
+            events.append("lease_acquired")
+            time_module.sleep(0.15)
+            events.append("lease_releasing")
+
+    worker = threading.Thread(target=holder)
+    worker.start()
+    while "lease_acquired" not in events:
+        time_module.sleep(0.01)
+
+    first = manager.rotate("duckduckgo:access_denied")
+    events.append("rotated")
+    second = manager.rotate("duckduckgo:access_denied")
+    worker.join()
+
+    assert first == "node-b"
+    assert second == "node-b"
+    assert rotations == ["duckduckgo:access_denied"]
+    assert events.index("lease_releasing") < events.index("rotated")
+
+
+def test_prepare_runtime_syncs_providers_and_injects_dedicated_egress(tmp_path: Path) -> None:
+    clash = tmp_path / "clash"
+    (clash / "proxy_providers").mkdir(parents=True)
+    (clash / "ruleset").mkdir(parents=True)
+    (clash / "proxy_providers" / "broker-BoostNet.yaml").write_text(
+        "proxies: []\n", encoding="utf-8"
+    )
+    (clash / "ruleset" / "github.mrs").write_bytes(b"ruleset-bytes")
+    (clash / "clash-verge.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "mixed-port": 7897,
+                "proxies": [
+                    {"name": "🇭🇰 香港 01", "type": "ss"},
+                    {"name": "剩余流量：100GB", "type": "ss"},
+                ],
+                "proxy-providers": {
+                    "BoostNet": {"type": "file", "path": "./proxy_providers/broker-BoostNet.yaml"}
+                },
+                "proxy-groups": [
+                    {"name": "🚀 节点选择", "type": "select", "proxies": ["DIRECT"]},
+                ],
+                "dns": {
+                    "enable": True,
+                    "enhanced-mode": "fake-ip",
+                    "nameserver": ["https://doh.pub/dns-query"],
+                },
+                "rules": ["RULE-SET,github,🚀 节点选择", "MATCH,🚀 节点选择"],
+                "rule-providers": {
+                    "github": {
+                        "type": "http",
+                        "path": "./ruleset/github.mrs",
+                        "url": "https://raw.githubusercontent.com/example/github.mrs",
+                    }
+                },
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=clash,
+        mihomo_executable=tmp_path / "mihomo.exe",
+    )
+
+    manager._prepare_runtime(clash / "clash-verge.yaml")
+
+    copied_provider = (
+        tmp_path / "runtime" / "sticky-proxy" / "proxy_providers" / "broker-BoostNet.yaml"
+    )
+    assert copied_provider.is_file()
+    generated = yaml.safe_load(
+        (tmp_path / "runtime" / "sticky-proxy" / "config.yaml").read_text(encoding="utf-8")
+    )
+    assert "rule-providers" not in generated
+    assert generated["dns"]["enhanced-mode"] == "fake-ip"
+    assert generated["dns"]["nameserver"] == ["https://doh.pub/dns-query"]
+    assert generated["dns"]["proxy-server-nameserver"] == ["223.5.5.5", "119.29.29.29"]
+    assert len(generated["proxy-groups"]) == 1
+    egress = generated["proxy-groups"][0]
+    assert egress["name"] == "OmniSearch-Egress"
+    assert egress["type"] == "select"
+    assert egress["proxies"] == ["🇭🇰 香港 01"]
+    assert egress["use"] == ["BoostNet"]
+    assert "剩余" in egress["exclude-filter"]
+    assert generated["rules"] == [
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "MATCH,OmniSearch-Egress",
+    ]
+    picked = manager._pick_selector_group(
+        {
+            "TAGSS-Main": {"type": "Selector", "all": ["JP-1"]},
+            "OmniSearch-Egress": {"type": "Selector", "all": ["🇭🇰 香港 01"]},
+        }
+    )
+    assert picked == "OmniSearch-Egress"
+
+
+def test_sticky_proxy_diagnostics_reports_selector_and_quarantine(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=tmp_path / "clash",
+        mihomo_executable=tmp_path / "mihomo.exe",
+    )
+    manager._quarantine_route("google", "JP-1")
+    monkeypatch.setattr(manager, "_healthy", lambda: True)
+    monkeypatch.setattr(
+        manager,
+        "_selector_snapshot",
+        lambda: (
+            {
+                "OmniSearch-Egress": {"type": "Selector", "now": "HK-1", "all": ["HK-1", "JP-1"]},
+                "HK-1": {"type": "Shadowsocks"},
+                "JP-1": {"type": "Shadowsocks"},
+            },
+            "OmniSearch-Egress",
+            {"type": "Selector", "now": "HK-1", "all": ["HK-1", "JP-1"]},
+        ),
+    )
+
+    diag = manager.diagnostics()
+
+    assert diag == {
+        "enabled": True,
+        "healthy": True,
+        "proxy_port": 17897,
+        "controller_port": 19097,
+        "selector_group": "OmniSearch-Egress",
+        "current_route": "HK-1",
+        "candidate_count": 2,
+        "quarantined_count": 1,
+    }
+
+
+def test_rotate_unlocked_prioritizes_lowest_latency_non_quarantined_nodes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=tmp_path / "clash",
+        mihomo_executable=tmp_path / "mihomo.exe",
+    )
+    manager._quarantine_route("google", "quarantined-fast")
+    monkeypatch.setattr(
+        manager,
+        "_selector_snapshot",
+        lambda: (
+            {
+                "OmniSearch-Egress": {
+                    "type": "Selector",
+                    "now": "dead-node",
+                    "all": ["dead-node", "slow-node", "quarantined-fast", "fastest-alive"],
+                },
+                "dead-node": {"type": "Shadowsocks"},
+                "slow-node": {"type": "Shadowsocks"},
+                "quarantined-fast": {"type": "Shadowsocks"},
+                "fastest-alive": {"type": "Shadowsocks"},
+            },
+            "OmniSearch-Egress",
+            {
+                "type": "Selector",
+                "now": "dead-node",
+                "all": ["dead-node", "slow-node", "quarantined-fast", "fastest-alive"],
+            },
+        ),
+    )
+    selected_puts: list[str] = []
+
+    class OkResponse:
+        status_code = 204
+
+        def raise_for_status(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "omnisearch.network.sticky_proxy.httpx.put",
+        lambda _url, *, json, **_kwargs: selected_puts.append(json["name"]) or OkResponse(),
+    )
+    monkeypatch.setattr(manager, "_egress_healthy", lambda **_kwargs: True)
+    monkeypatch.setattr(
+        "omnisearch.network.sticky_proxy.fetch_group_delays",
+        lambda _port, _group: {
+            "quarantined-fast": 40,
+            "fastest-alive": 80,
+            "slow-node": 300,
+        },
+    )
+
+    picked = manager._rotate_unlocked("google:access_denied")
+
+    assert picked == "fastest-alive"
+    assert selected_puts == ["fastest-alive"]
+
+    selected_puts.clear()
+    monkeypatch.setattr(
+        "omnisearch.network.sticky_proxy.fetch_group_delays",
+        lambda _port, _group: {},
+    )
+    picked_fallback = manager._rotate_unlocked()
+    assert picked_fallback in {"slow-node", "quarantined-fast", "fastest-alive"}
+    assert len(selected_puts) == 1
+
+
+def test_ensure_rotates_healthy_instance_with_dead_egress_without_restarting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    clash = tmp_path / "clash"
+    clash.mkdir()
+    (clash / "clash-verge.yaml").write_text("proxies: []\n", encoding="utf-8")
+    executable = tmp_path / "mihomo.exe"
+    executable.touch()
+    manager = StickyProxyManager(
+        runtime_dir=tmp_path / "runtime",
+        clash_config_dir=clash,
+        mihomo_executable=executable,
+    )
+    events: list[str] = []
+    monkeypatch.setattr(manager, "_healthy", lambda: True)
+    monkeypatch.setattr(manager, "_egress_healthy", lambda **_kwargs: False)
+    monkeypatch.setattr(manager, "_rotate_unlocked", lambda: events.append("rotate") or "node-ok")
+    monkeypatch.setattr(manager, "_stop", lambda: events.append("stop"))
+    monkeypatch.setattr(manager, "_start", lambda: events.append("start"))
+
+    manager.ensure()
+
+    assert events == ["rotate"]

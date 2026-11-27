@@ -9,12 +9,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from omnisearch import __version__
 from omnisearch.config import get_settings
 from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
 from omnisearch.core.research.coordinator import ResearchCoordinator
 from omnisearch.core.research.state_machine import InvalidTransition
 from omnisearch.domain.enums import Channel, ResearchStatus, SourceCategory
 from omnisearch.domain.models import ResearchCreate, ResearchEvent, ResearchTask, SourceDefinition
+from omnisearch.providers.aliases import normalize_source_id
 from omnisearch.providers.registry import SourceRegistry
 from omnisearch.runtime import build_runtime
 from omnisearch.services.acquisition import (
@@ -57,7 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="OmniSearch API",
-    version="0.1.0",
+    version=__version__,
     description="Agent-first multilingual research search and acquisition API",
     lifespan=lifespan,
 )
@@ -166,7 +168,7 @@ class RuntimeBudgetResponse(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok", "version": __version__}
 
 
 @app.get("/v1/sources", response_model=list[SourceDefinition])
@@ -181,7 +183,7 @@ def list_sources(
 @app.get("/v1/sources/{source_id}", response_model=SourceDefinition)
 def get_source(source_id: str, registry: SourceRegistryDep) -> SourceDefinition:
     try:
-        return registry.get(source_id)
+        return registry.get(normalize_source_id(source_id))
     except LookupError as error:
         raise HTTPException(status_code=404, detail="search source not found") from error
 
@@ -193,6 +195,7 @@ async def get_source_health(service: SearchServiceDep) -> list[SourceHealth]:
 
 @app.get("/v1/provider-diagnostics")
 def get_provider_diagnostics(
+    request: Request,
     telemetry: ProviderTelemetryDep,
     hours: int = 24,
     limit: int = 100,
@@ -201,7 +204,15 @@ def get_provider_diagnostics(
         raise HTTPException(status_code=422, detail="hours must be between 1 and 2160")
     if not 1 <= limit <= 500:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 500")
-    return telemetry.report(hours=hours, limit=limit)
+    report = telemetry.report(hours=hours, limit=limit)
+    report["runtime"] = request.app.state.runtime.runtime_diagnostics()
+    return report
+
+
+@app.post("/v1/maintenance")
+def run_runtime_maintenance(request: Request) -> dict[str, int]:
+    rt = request.app.state.runtime
+    return rt.maintenance.run_once(active_profile_dirs=rt.active_chrome_profile_dirs())
 
 
 @app.post("/v1/search", response_model=QuickSearchResponse)

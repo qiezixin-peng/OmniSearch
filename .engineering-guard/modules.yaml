@@ -1,0 +1,116 @@
+schema_version: 1
+
+modules:
+  foundation:
+    paths:
+      - src/omnisearch/__init__.py
+      - src/omnisearch/config.py
+      - src/omnisearch/observability.py
+      - src/omnisearch/domain/**
+      - src/omnisearch/security/**
+      - src/omnisearch/extractors/**
+      - src/omnisearch/network/**
+      - pyproject.toml
+      - .env.example
+      - alembic.ini
+      - requirements*.lock
+    depends_on: []
+    criticality: high
+
+  models:
+    paths:
+      - src/omnisearch/models/**
+    depends_on:
+      - foundation
+    criticality: normal
+
+  fetchers:
+    paths:
+      - src/omnisearch/fetchers/**
+      - src/omnisearch/bridges/**
+    depends_on:
+      - foundation
+    criticality: high
+
+  providers:
+    paths:
+      - src/omnisearch/providers/**
+    depends_on:
+      - foundation
+      - fetchers
+    criticality: high
+
+  research_engine:
+    paths:
+      - src/omnisearch/core/**
+      - src/omnisearch/services/**
+      - src/omnisearch/storage/**
+      - migrations/**
+    depends_on:
+      - foundation
+      - models
+      - fetchers
+      - providers
+    criticality: high
+    data_models:
+      - research_tasks
+      - documents
+      - provider_attempts
+
+  workers:
+    paths:
+      - src/omnisearch/workers/**
+    depends_on:
+      - foundation
+      - research_engine
+    criticality: high
+
+  runtime:
+    paths:
+      - src/omnisearch/runtime.py
+    depends_on:
+      - foundation
+      - models
+      - fetchers
+      - providers
+      - research_engine
+      - workers
+    criticality: critical
+
+  quality:
+    paths:
+      - src/omnisearch/quality/**
+      - benchmarks/**
+    depends_on:
+      - foundation
+      - research_engine
+      - runtime
+    criticality: normal
+
+  hooks:
+    paths:
+      - src/omnisearch/hooks/**
+    depends_on:
+      - foundation
+    criticality: normal
+
+  apps:
+    paths:
+      - src/omnisearch/apps/**
+      - scripts/**
+      - docker/**
+      - docker-compose.yml
+    depends_on:
+      - foundation
+      - providers
+      - research_engine
+      - workers
+      - runtime
+      - quality
+    criticality: high
+    public_api_paths:
+      - src/omnisearch/apps/api/main.py
+      - src/omnisearch/apps/mcp/server.py
+    contracts:
+      - omnisearch-rest-api
+      - omnisearch-mcp-tools

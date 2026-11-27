@@ -58,13 +58,18 @@ class SourceRegistry:
         channels: set[Channel] | None = None,
         limit: int = 8,
     ) -> list[SourceDefinition]:
-        candidates = [
-            source
-            for source in self.list()
-            if source.category in categories
-            and (
-                channels is None
-                or any(adapter.channel in channels for adapter in source.adapters)
-            )
-        ]
+        def matching(target_categories: set[SourceCategory]) -> list[SourceDefinition]:
+            return [
+                source
+                for source in self.list()
+                if source.category in target_categories
+                and (
+                    channels is None
+                    or any(adapter.channel in channels for adapter in source.adapters)
+                )
+            ]
+
+        candidates = matching(categories)
+        if not candidates and SourceCategory.DOCUMENTATION in categories:
+            candidates = matching(categories | {SourceCategory.WEB})
         return candidates[:limit]

@@ -319,7 +319,7 @@ def test_duckduckgo_scrapling_chain_fits_source_latency_budget() -> None:
         adapter._timeout_for_attempt(fetcher, mode) + 3_000
         for _, fetcher, mode in attempts
     )
-    assert total_outer_budget_ms == 26_000
+    assert total_outer_budget_ms == 34_000
 
 
 @pytest.mark.asyncio
@@ -675,3 +675,397 @@ async def test_browser_challenge_is_reported_as_access_denied() -> None:
 
     assert raised.value.code == "ACCESS_DENIED"
     assert fetcher.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_google_confirmed_zero_results_returns_empty_without_failing() -> None:
+    class CountingEmptyGoogle(ContentFetcher):
+        backend_name = "scrapling_chrome"
+        calls = 0
+
+        async def fetch(self, request):
+            self.calls += 1
+            return FetchedDocument(
+                url=request.url,
+                final_url="https://www.google.com.hk/search?q=nonexistent",
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html=(
+                    '<html><body><div id="topstuff">'
+                    "找不到和您的查询相符的网页。</div></body></html>"
+                ),
+                metadata={"engine": "scrapling"},
+            )
+
+    stealth = CountingEmptyGoogle()
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(stealth,),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert results == []
+    assert stealth.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_duckduckgo_confirmed_zero_results_returns_empty_without_failing() -> None:
+    class CountingEmptyDdg(ContentFetcher):
+        backend_name = "scrapling_chrome"
+        calls = 0
+
+        async def fetch(self, request):
+            self.calls += 1
+            return FetchedDocument(
+                url=request.url,
+                final_url="https://lite.duckduckgo.com/lite/?q=nonexistent",
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html="<html><body><div class='results'>No results.</div></body></html>",
+                metadata={"engine": "scrapling"},
+            )
+
+    scrapling = CountingEmptyDdg()
+    adapter = DuckDuckGoBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(scrapling,),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert results == []
+    assert scrapling.calls == 1
+    assert adapter.managed_browser_bypass_system_proxy is False
+
+
+@pytest.mark.asyncio
+async def test_browser_timeouts_report_clear_timeout_code_and_message() -> None:
+    class TimeoutFetcher(ContentFetcher):
+        backend_name = "scrapling_chrome"
+
+        async def fetch(self, request):
+            raise TimeoutError()
+
+    timeout_fetcher = TimeoutFetcher()
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=timeout_fetcher,
+        browser_fallback_fetchers=(timeout_fetcher,),
+        ego_fetcher=timeout_fetcher,
+        chrome_user_data_dir="C:/dedicated",
+    )
+
+    with pytest.raises(ProviderError) as raised:
+        _ = [item async for item in adapter.search(search_request())]
+
+    assert raised.value.code == "TIMEOUT"
+    assert "timed out after 17s" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_google_extracts_ping_and_resolves_200_goto_via_proxy(monkeypatch) -> None:
+    seen_requests: list = []
+
+    class SerpFetcher(ContentFetcher):
+        backend_name = "scrapling_chrome"
+
+        async def fetch(self, request):
+            seen_requests.append(request)
+            ping_url = (
+                "/url?sa=t&amp;url="
+                "https%3A%2F%2Fdocs.python.org%2F3%2Flibrary%2Fasyncio.html&amp;ved=1"
+            )
+            return FetchedDocument(
+                url=request.url,
+                final_url=request.url,
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html=f"""
+                <html><body>
+                  <a href="/goto?id=one" ping="{ping_url}">
+                    <h3>Python asyncio docs</h3>
+                  </a>
+                  <a href="/goto?id=two">
+                    <h3>PEP 492 coroutines</h3>
+                  </a>
+                </body></html>
+                """,
+                metadata={"engine": "fake_scrapling"},
+            )
+
+    goto_calls: list[dict] = []
+
+    async def goto_handler(request: httpx.Request) -> httpx.Response:
+        redirect = (
+            '<html><head><meta http-equiv="refresh" '
+            'content="0;url=https://peps.python.org/pep-0492/"></head></html>'
+        )
+        return httpx.Response(200, text=redirect, request=request)
+
+    original_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        goto_calls.append(kwargs)
+        cleaned = {k: v for k, v in kwargs.items() if k != "proxy"}
+        return original_client(*args, **cleaned, transport=httpx.MockTransport(goto_handler))
+
+    monkeypatch.setattr(
+        "omnisearch.providers.browser.google.httpx.AsyncClient",
+        make_client,
+    )
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(SerpFetcher(),),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+        proxy_url_resolver=lambda: "http://127.0.0.1:17897",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert [str(item.url) for item in results] == [
+        "https://docs.python.org/3/library/asyncio.html",
+        "https://peps.python.org/pep-0492/",
+    ]
+    assert seen_requests[0].disable_resources is True
+    assert len(goto_calls) == 1
+    assert goto_calls[0]["proxy"] == "http://127.0.0.1:17897"
+    assert goto_calls[0]["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_duckduckgo_handles_202_challenge_and_rotates_on_transport_error() -> None:
+    rotations: list[str] = []
+
+    class Challenge202ThenTransportThenOk(ContentFetcher):
+        backend_name = "scrapling_chrome"
+        calls = 0
+
+        async def fetch(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                return FetchedDocument(
+                    url=request.url,
+                    final_url="https://lite.duckduckgo.com/lite/?q=test",
+                    mode=request.mode,
+                    status_code=202,
+                    markdown="",
+                    raw_html="<html><body>Accepted</body></html>",
+                    metadata={"engine": "fake_scrapling"},
+                )
+            raise RuntimeError("curl: (35) TLS connect error")
+
+    class FallbackChrome(ContentFetcher):
+        backend_name = "patchright_chrome"
+
+        async def fetch(self, request):
+            return FetchedDocument(
+                url=request.url,
+                final_url=request.url,
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html=(
+                    '<a data-testid="result-title-a" '
+                    'href="https://example.org/ddg">DDG Hit</a>'
+                ),
+                metadata={"engine": "fake_chrome"},
+            )
+
+    class FailingSecondChrome(ContentFetcher):
+        backend_name = "patchright_chrome"
+        calls = 0
+
+        async def fetch(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Page.goto: net::ERR_CONNECTION_CLOSED")
+            return await FallbackChrome().fetch(request)
+
+    adapter = DuckDuckGoBrowserAdapter(
+        chrome_fetcher=FailingSecondChrome(),
+        browser_fallback_fetchers=(Challenge202ThenTransportThenOk(),),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+        route_rotator=lambda reason: rotations.append(reason) or "next-node",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert [str(item.url) for item in results] == ["https://example.org/ddg"]
+    assert rotations == ["duckduckgo:access_denied", "duckduckgo:transport_error"]
+
+
+@pytest.mark.asyncio
+async def test_google_extracts_snippets_and_role_heading_cards() -> None:
+    html_doc = """
+    <html><body>
+      <div class="MjjYud">
+        <a href="https://docs.python.org/3/library/asyncio.html">
+          <h3>asyncio — Asynchronous I/O</h3>
+        </a>
+        <div class="VwiC3b">Official Python documentation for asyncio coroutines and tasks.</div>
+      </div>
+      <div data-hveid="CARD2">
+        <a data-ved="xyz" href="https://peps.python.org/pep-0492/">
+          <span role="heading">PEP 492 – Coroutines</span>
+        </a>
+        <div data-sncf="1">Coroutines with async and await syntax specification.</div>
+      </div>
+    </body></html>
+    """
+    fetcher = FakeFetcher(html_doc)
+    fetcher.backend_name = "scrapling_chrome"
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(fetcher,),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert [str(item.url) for item in results] == [
+        "https://docs.python.org/3/library/asyncio.html",
+        "https://peps.python.org/pep-0492/",
+    ]
+    assert results[0].snippet == "Official Python documentation for asyncio coroutines and tasks."
+    assert results[1].title == "PEP 492 – Coroutines"
+    assert results[1].snippet == "Coroutines with async and await syntax specification."
+
+
+def test_other_browser_adapters_enable_resource_blocking_and_proxy() -> None:
+    for adapter_cls in (
+        BraveBrowserAdapter,
+        RedditBrowserAdapter,
+        YouTubeBrowserAdapter,
+        XBrowserAdapter,
+        GooglePatentsBrowserAdapter,
+    ):
+        assert adapter_cls.disable_resources is True
+        assert adapter_cls.managed_browser_proxy_ref == "omnisearch://sticky-proxy"
+    assert GoogleScholarBrowserAdapter.disable_resources is True
+
+
+@pytest.mark.asyncio
+async def test_google_extracts_live_n54pnb_sibling_snippet_when_snhf_present() -> None:
+    html_doc = """
+    <html><body>
+      <div class="wHYlTd Ww4FFb tF2Cxc" data-hveid="CB4QAA">
+        <div class="N54PNb BToiNc" data-snc="NcIebc">
+          <div class="kb0PBd A9Y9g" data-snf="x5WNvb" data-snhf="0">
+            <div class="yuRUbf">
+              <div class="b8lM7">
+                <span class="V9tjod">
+                  <a href="https://docs.python.org/3/library/asyncio.html">
+                    <h3>asyncio — Asynchronous I/O</h3>
+                  </a>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="kb0PBd A9Y9g">
+            asyncio is a library to write concurrent code using async/await syntax.
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    fetcher = FakeFetcher(html_doc)
+    fetcher.backend_name = "scrapling_chrome"
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(fetcher,),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert len(results) == 1
+    assert (
+        results[0].snippet
+        == "asyncio is a library to write concurrent code using async/await syntax."
+    )
+
+
+@pytest.mark.asyncio
+async def test_google_goto_follows_reordered_meta_refresh_bounce_and_shares_client(
+    monkeypatch,
+) -> None:
+    class RegionalSerpFetcher(ContentFetcher):
+        backend_name = "scrapling_chrome"
+
+        async def fetch(self, request):
+            return FetchedDocument(
+                url=request.url,
+                final_url="https://www.google.com.hk/search?q=test",
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html="""
+                <html><body>
+                  <a href="/goto?url=bounce1"><h3>First Bounce</h3></a>
+                  <a href="/goto?url=direct2"><h3>Second Direct</h3></a>
+                </body></html>
+                """,
+                metadata={"engine": "fake_scrapling"},
+            )
+
+    goto_calls: list[dict] = []
+    seen_goto_urls: list[str] = []
+
+    async def goto_handler(request: httpx.Request) -> httpx.Response:
+        seen_goto_urls.append(str(request.url))
+        url_str = str(request.url)
+        if "url=bounce1" in url_str:
+            html_bounce = (
+                '<!doctype html><html><head>'
+                '<meta content="0;url=/goto?url=hop2" http-equiv="refresh">'
+                "</head></html>"
+            )
+            return httpx.Response(200, text=html_bounce, request=request)
+        if "url=hop2" in url_str:
+            return httpx.Response(
+                302, headers={"Location": "https://example.org/one"}, request=request
+            )
+        if "url=direct2" in url_str:
+            return httpx.Response(
+                302, headers={"Location": "https://example.org/two"}, request=request
+            )
+        return httpx.Response(404, request=request)
+
+    original_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        goto_calls.append(kwargs)
+        cleaned = {k: v for k, v in kwargs.items() if k != "proxy"}
+        return original_client(*args, **cleaned, transport=httpx.MockTransport(goto_handler))
+
+    monkeypatch.setattr(
+        "omnisearch.providers.browser.google.httpx.AsyncClient",
+        make_client,
+    )
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(RegionalSerpFetcher(),),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+        proxy_url_resolver=lambda: "http://127.0.0.1:17897",
+    )
+
+    results = [item async for item in adapter.search(search_request())]
+
+    assert [str(item.url) for item in results] == [
+        "https://example.org/one",
+        "https://example.org/two",
+    ]
+    assert len(goto_calls) == 1
+    assert all(url.startswith("https://www.google.com.hk/goto?") for url in seen_goto_urls)

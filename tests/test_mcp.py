@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from mcp import Client
 
@@ -94,6 +96,50 @@ async def test_mcp_merges_agent_and_omnisearch_discoveries() -> None:
         assert len(payload["results"][0]["queries"]) == 2
 
 
+@pytest.mark.asyncio
+async def test_mcp_merges_three_discovery_paths() -> None:
+    async with Client(server.mcp) as client:
+        result = await client.call_tool(
+            "merge_search_results",
+            {
+                "results": [
+                    {
+                        "discovery_path": "omnisearch",
+                        "source_id": "arxiv",
+                        "title": "Shared preprint",
+                        "url": "https://arxiv.org/abs/2501.00001?ref=omni",
+                        "query": "shared preprint arxiv",
+                        "external_identifiers": {"arxiv": "2501.00001"},
+                    },
+                    {
+                        "discovery_path": "agent_builtin",
+                        "source_id": "antigravity_search_web",
+                        "title": "Shared preprint",
+                        "url": "https://arxiv.org/abs/2501.00001",
+                        "query": "shared preprint overview",
+                    },
+                    {
+                        "discovery_path": "agent_browser",
+                        "source_id": "antigravity_browser",
+                        "title": "Shared preprint live page",
+                        "url": "https://arxiv.org/abs/2501.00001#abstract",
+                        "query": "interactive browser check",
+                    },
+                ]
+            },
+        )
+        payload = result.structured_content
+        assert payload["input_count"] == 3
+        assert payload["unique_count"] == 1
+        assert payload["duplicates_removed"] == 2
+        assert payload["results"][0]["discovery_paths"] == [
+            "omnisearch",
+            "agent_builtin",
+            "agent_browser",
+        ]
+        assert len(payload["results"][0]["queries"]) == 3
+
+
 def test_agent_can_supply_complete_research_plan(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv(
         "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'agent-plan.db').as_posix()}"
@@ -158,5 +204,91 @@ def test_agent_can_supply_complete_research_plan(tmp_path, monkeypatch) -> None:
         assert restored.status is ResearchStatus.PLANNED
         assert len(persisted_plan.queries) == 2
     finally:
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_research_start_invalid_source_leaves_no_orphan_draft_task(
+    tmp_path, monkeypatch
+) -> None:
+    db_file = tmp_path / "mcp.db"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+    try:
+        sub_questions = [
+            server.AgentSubQuestion(key="overview", objective="Verify official sources"),
+        ]
+        queries = [
+            server.AgentPlannedQuery(
+                sub_question_key="overview",
+                language="en",
+                query="python asyncio documentation",
+                sources=["browser"],
+            ),
+        ]
+        with pytest.raises(ValueError) as raised:
+            await server.research_start(
+                question="Python asyncio documentation",
+                sub_questions=sub_questions,
+                queries=queries,
+            )
+        assert "valid configured sources" in str(raised.value)
+        with sqlite3.connect(db_file) as connection:
+            count = connection.execute("SELECT COUNT(*) FROM research_tasks").fetchone()[0]
+        assert count == 0
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_diagnostics_runtime_and_research_start_normalizes_aliases(
+    tmp_path, monkeypatch
+) -> None:
+    db_file = tmp_path / "mcp_alias.db"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+    try:
+        diag = server.get_provider_diagnostics()
+        assert "runtime" in diag
+        assert "browser_pools" in diag["runtime"]
+        assert "doh_cache" in diag["runtime"]
+
+        sub_questions = [
+            server.AgentSubQuestion(key="docs", objective="Find official docs and code"),
+        ]
+        queries = [
+            server.AgentPlannedQuery(
+                sub_question_key="docs",
+                language="en",
+                query="python asyncio",
+                sources=["google_browser", "gh"],
+            ),
+        ]
+        started = await server.research_start(
+            question="Python asyncio",
+            sub_questions=sub_questions,
+            queries=queries,
+        )
+        assert started["status"] == "scheduled"
+        persisted = engine.repository.load_plan(engine.coordinator.get(started["research_id"]).id)
+        assert persisted.queries[0].sources == ["google", "github"]
+    finally:
+        for task in list(server._background_tasks):
+            task.cancel()
+        server._background_tasks.clear()
+        server._runtime = None
         engine.close()
         get_settings.cache_clear()

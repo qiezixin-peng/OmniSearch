@@ -33,6 +33,16 @@ async def _heartbeat(path: Path, interval: float = 5.0) -> None:
         await asyncio.sleep(interval)
 
 
+async def _maintenance_loop(runtime, interval: float = 21_600.0) -> None:
+    while True:
+        with suppress(Exception):
+            await asyncio.to_thread(
+                runtime.maintenance.run_once,
+                active_profile_dirs=runtime.active_chrome_profile_dirs(),
+            )
+        await asyncio.sleep(interval)
+
+
 async def serve(poll_interval: float, heartbeat_file: Path | None = None) -> None:
     runtime = build_runtime()
     worker = ResearchWorker(
@@ -44,18 +54,27 @@ async def serve(poll_interval: float, heartbeat_file: Path | None = None) -> Non
     heartbeat_task = (
         asyncio.create_task(_heartbeat(heartbeat_file)) if heartbeat_file is not None else None
     )
+    maintenance_task = (
+        asyncio.create_task(_maintenance_loop(runtime))
+        if getattr(runtime, "maintenance", None) is not None
+        else None
+    )
     try:
         while True:
             worked = await worker.run_once()
             if not worked:
                 await asyncio.sleep(poll_interval)
     finally:
+        if maintenance_task is not None:
+            maintenance_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance_task
         if heartbeat_task is not None:
             heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat_task
             heartbeat_file.unlink(missing_ok=True)
-        runtime.close()
+        await runtime.aclose()
 
 
 def run() -> None:

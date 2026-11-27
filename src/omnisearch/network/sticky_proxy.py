@@ -1,14 +1,29 @@
-import json
 import os
 import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import httpx
-import yaml
+
+from omnisearch.network.sticky_proxy_config import (
+    BLOCKED_NODE_LABELS,
+    DEDICATED_SELECTOR,
+    META_PROXY_TYPE_NAMES,
+    META_PROXY_TYPES,
+    count_quarantined_routes,
+    fetch_group_delays,
+    inject_dedicated_egress,
+    pick_selector_group,
+    prepare_runtime_config,
+    read_quarantined_routes,
+    record_quarantined_route,
+)
 
 
 class StickyProxyUnavailable(RuntimeError):
@@ -24,6 +39,11 @@ class StickyProxyManager:
     without changing the user's global proxy policy.
     """
 
+    _DEDICATED_SELECTOR = DEDICATED_SELECTOR
+    _BLOCKED_NODE_LABELS = BLOCKED_NODE_LABELS
+    _META_PROXY_TYPES = META_PROXY_TYPES
+    _META_PROXY_TYPE_NAMES = META_PROXY_TYPE_NAMES
+
     def __init__(
         self,
         *,
@@ -34,6 +54,9 @@ class StickyProxyManager:
         controller_port: int = 19097,
         enabled: bool = True,
         route_quarantine_seconds: float = 21_600.0,
+        preferred_selector: str | None = None,
+        min_rotate_interval_seconds: float = 5.0,
+        rotate_wait_idle_seconds: float = 6.0,
     ) -> None:
         self.runtime_dir = Path(runtime_dir) / "sticky-proxy"
         self.clash_config_dir = Path(clash_config_dir).expanduser().resolve()
@@ -42,15 +65,44 @@ class StickyProxyManager:
         self.controller_port = controller_port
         self.enabled = enabled
         self.route_quarantine_seconds = route_quarantine_seconds
+        self.preferred_selector = preferred_selector
+        self.min_rotate_interval_seconds = min_rotate_interval_seconds
+        self.rotate_wait_idle_seconds = rotate_wait_idle_seconds
         self._last_egress_check = 0.0
         self._rotation_cursor = 0
         self._rotation_lock = threading.Lock()
+        self._route_condition = threading.Condition()
+        self._active_users = 0
+        self._last_rotated_at: dict[str, float] = {}
+
+    @contextmanager
+    def use_route(self) -> Iterator[None]:
+        """Track an active in-flight consumer so concurrent rotations wait briefly."""
+        with self._route_condition:
+            self._active_users += 1
+        try:
+            yield
+        finally:
+            with self._route_condition:
+                self._active_users = max(0, self._active_users - 1)
+                if self._active_users == 0:
+                    self._route_condition.notify_all()
 
     def resolve(self, reference: str) -> dict[str, str]:
         if reference != "omnisearch://sticky-proxy":
             raise StickyProxyUnavailable(f"unknown managed proxy reference: {reference}")
         self.ensure()
         return {"server": f"http://127.0.0.1:{self.proxy_port}"}
+
+    def proxy_url(self) -> str | None:
+        """Ensure the private sticky proxy is running and return its local HTTP URL."""
+        if not self.enabled:
+            return None
+        try:
+            self.ensure()
+        except StickyProxyUnavailable:
+            return None
+        return f"http://127.0.0.1:{self.proxy_port}"
 
     def ensure(self) -> None:
         if not self.enabled:
@@ -89,7 +141,11 @@ class StickyProxyManager:
             if self._healthy() and self._egress_healthy():
                 return
             if self._healthy():
-                self._stop()
+                try:
+                    self._rotate_unlocked()
+                    return
+                except StickyProxyUnavailable:
+                    self._stop()
             for _attempt in range(2):
                 self._prepare_runtime(source)
                 self._start()
@@ -98,7 +154,7 @@ class StickyProxyManager:
                         break
                     time.sleep(0.1)
                 if self._healthy():
-                    if self._egress_healthy(force=True):
+                    if self._egress_healthy(force=True, timeout=2.0):
                         return
                     # The selector copied from Clash may point at a node that
                     # has just gone offline. Select a working alternate while
@@ -118,9 +174,32 @@ class StickyProxyManager:
 
     def rotate(self, reason: str = "provider_challenge") -> str | None:
         """Rotate only the private selector after a route-specific challenge."""
+        scope = reason.partition(":")[0] if reason.endswith(":access_denied") else ""
         with self._rotation_lock:
+            now = time.monotonic()
+            if (
+                scope
+                and self.min_rotate_interval_seconds > 0
+                and now - self._last_rotated_at.get(scope, 0.0) < self.min_rotate_interval_seconds
+            ):
+                return self.current_route()
+            self._wait_for_active_users()
             self.ensure()
-            return self._rotate_unlocked(reason)
+            selected = self._rotate_unlocked(reason)
+            if scope:
+                self._last_rotated_at[scope] = time.monotonic()
+            return selected
+
+    def _wait_for_active_users(self) -> None:
+        if self.rotate_wait_idle_seconds <= 0:
+            return
+        deadline = time.monotonic() + self.rotate_wait_idle_seconds
+        with self._route_condition:
+            while self._active_users > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._route_condition.wait(timeout=remaining)
 
     def current_route(self) -> str | None:
         """Return the private selector route without exposing it outside the process."""
@@ -131,6 +210,43 @@ class StickyProxyManager:
             return None
         current = group.get("now")
         return current if isinstance(current, str) and current else None
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return a bounded diagnostic snapshot without starting or rotating proxies."""
+        healthy = self._healthy() if self.enabled else False
+        selector_group: str | None = None
+        current_route: str | None = None
+        candidate_count = 0
+        if healthy:
+            try:
+                proxies, group_name, group = self._selector_snapshot()
+                selector_group = group_name
+                now = group.get("now")
+                current_route = now if isinstance(now, str) and now else None
+                candidate_count = sum(
+                    1
+                    for name in group.get("all", [])
+                    if not any(label in name for label in self._BLOCKED_NODE_LABELS)
+                    and (proxies.get(name) or {}).get("type") not in self._META_PROXY_TYPES
+                )
+            except StickyProxyUnavailable:
+                healthy = False
+        return {
+            "enabled": self.enabled,
+            "healthy": healthy,
+            "proxy_port": self.proxy_port,
+            "controller_port": self.controller_port,
+            "selector_group": selector_group,
+            "current_route": current_route,
+            "candidate_count": candidate_count,
+            "quarantined_count": self._count_active_quarantined_routes(),
+        }
+
+    def _count_active_quarantined_routes(self) -> int:
+        return count_quarantined_routes(self.runtime_dir)
+
+    def _pick_selector_group(self, proxies: dict) -> str | None:
+        return pick_selector_group(proxies, self.preferred_selector)
 
     def _selector_snapshot(self) -> tuple[dict, str, dict]:
         try:
@@ -143,14 +259,7 @@ class StickyProxyManager:
             proxies = response.json().get("proxies", {})
         except (httpx.HTTPError, ValueError) as error:
             raise StickyProxyUnavailable("cannot inspect private proxy routes") from error
-        group_name = next(
-            (
-                name
-                for name, item in proxies.items()
-                if item.get("type") == "Selector" and "TAGSS" in name
-            ),
-            None,
-        )
+        group_name = self._pick_selector_group(proxies)
         if group_name is None:
             raise StickyProxyUnavailable("private proxy selector was not found")
         group = proxies[group_name]
@@ -163,14 +272,12 @@ class StickyProxyManager:
         if scope and isinstance(current, str):
             self._quarantine_route(scope, current)
         quarantined = self._active_quarantined_routes(scope) if scope else set()
-        blocked_labels = ("官网", "流量", "剩余", "到期", "重置", "套餐")
         candidates = [
             name
             for name in group.get("all", [])
             if name != current
-            and not any(label in name for label in blocked_labels)
-            and (proxies.get(name) or {}).get("type")
-            not in {"Selector", "URLTest", "Fallback", "LoadBalance", "Direct", "Reject"}
+            and not any(label in name for label in self._BLOCKED_NODE_LABELS)
+            and (proxies.get(name) or {}).get("type") not in self._META_PROXY_TYPES
         ]
         preferred = [name for name in candidates if name not in quarantined]
         if preferred:
@@ -179,7 +286,15 @@ class StickyProxyManager:
             raise StickyProxyUnavailable("private proxy selector has no alternate nodes")
         start = self._rotation_cursor % len(candidates)
         ordered = candidates[start:] + candidates[:start]
-        for offset, candidate in enumerate(ordered[:6], start=1):
+        delays = fetch_group_delays(self.controller_port, group_name)
+        if delays:
+            fast = sorted(
+                (name for name in candidates if name in delays),
+                key=lambda name: delays[name],
+            )
+            fast_set = set(fast)
+            ordered = fast + [name for name in ordered if name not in fast_set]
+        for offset, candidate in enumerate(ordered[:12], start=1):
             try:
                 result = httpx.put(
                     f"http://127.0.0.1:{self.controller_port}/proxies/"
@@ -198,110 +313,48 @@ class StickyProxyManager:
         raise StickyProxyUnavailable("no alternate private proxy node has healthy egress")
 
     def _active_quarantined_routes(self, scope: str) -> set[str]:
-        path = self.runtime_dir / "route-quarantine.json"
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            return set()
-        now = time.time()
-        entries = payload.get(scope, {}) if isinstance(payload, dict) else {}
-        if not isinstance(entries, dict):
-            return set()
-        return {
-            name
-            for name, expires_at in entries.items()
-            if isinstance(name, str)
-            and isinstance(expires_at, (int, float))
-            and expires_at > now
-        }
+        return read_quarantined_routes(self.runtime_dir, scope)
 
     def _quarantine_route(self, scope: str, route: str) -> None:
-        path = self.runtime_dir / "route-quarantine.json"
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        now = time.time()
-        cleaned: dict[str, dict[str, float]] = {}
-        for key, entries in payload.items():
-            if not isinstance(key, str) or not isinstance(entries, dict):
-                continue
-            active = {
-                name: float(expires_at)
-                for name, expires_at in entries.items()
-                if isinstance(name, str)
-                and isinstance(expires_at, (int, float))
-                and expires_at > now
-            }
-            if active:
-                cleaned[key] = active
-        cleaned.setdefault(scope, {})[route] = now + self.route_quarantine_seconds
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary.replace(path)
+        record_quarantined_route(self.runtime_dir, scope, route, self.route_quarantine_seconds)
 
     def _prepare_runtime(self, source: Path) -> None:
-        config = yaml.safe_load(source.read_text(encoding="utf-8"))
-        if not isinstance(config, dict):
-            raise StickyProxyUnavailable("the Clash Verge configuration is invalid")
-        for key in (
-            "port",
-            "socks-port",
-            "redir-port",
-            "tproxy-port",
-            "external-controller-pipe",
-            "external-controller-unix",
-            "external-controller-tls",
-            "listeners",
-        ):
-            config.pop(key, None)
-        config.update(
-            {
-                "mixed-port": self.proxy_port,
-                "external-controller": f"127.0.0.1:{self.controller_port}",
-                "secret": "",
-                "allow-lan": False,
-                "bind-address": "127.0.0.1",
-                "log-level": "warning",
-            }
+        prepare_runtime_config(
+            source,
+            self.runtime_dir,
+            self.clash_config_dir,
+            proxy_port=self.proxy_port,
+            controller_port=self.controller_port,
+            unavailable_error=StickyProxyUnavailable,
         )
-        tun = config.get("tun")
-        if isinstance(tun, dict):
-            tun["enable"] = False
-        dns = config.get("dns")
-        if isinstance(dns, dict) and dns.get("listen"):
-            dns["listen"] = "127.0.0.1:17853"
 
-        target = self.runtime_dir / "config.yaml"
-        target.write_text(
-            yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
-        cache = self.clash_config_dir / "cache.db"
-        if cache.is_file():
-            shutil.copy2(cache, self.runtime_dir / "cache.db")
-        for name in ("Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat"):
-            source_data = self.clash_config_dir / name
-            target_data = self.runtime_dir / name
-            if source_data.is_file() and not target_data.exists():
-                try:
-                    os.link(source_data, target_data)
-                except OSError:
-                    shutil.copy2(source_data, target_data)
+    @classmethod
+    def _inject_dedicated_egress(cls, config: dict) -> None:
+        inject_dedicated_egress(config)
 
     def _start(self) -> None:
         log_path = self.runtime_dir / "mihomo.log"
         log = log_path.open("ab")
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            private_executable = self.runtime_dir / "omnisearch-mihomo.exe"
+            source_stat = self.mihomo_executable.stat()
+            copy_required = True
+            try:
+                private_stat = private_executable.stat()
+                copy_required = (
+                    private_stat.st_size != source_stat.st_size
+                    or private_stat.st_mtime_ns != source_stat.st_mtime_ns
+                )
+            except FileNotFoundError:
+                pass
+            if copy_required:
+                staged_executable = private_executable.with_suffix(".exe.new")
+                shutil.copy2(self.mihomo_executable, staged_executable)
+                os.replace(staged_executable, private_executable)
             process = subprocess.Popen(
                 [
-                    str(self.mihomo_executable),
+                    str(private_executable),
                     "-d",
                     str(self.runtime_dir),
                     "-f",

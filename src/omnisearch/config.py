@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     chrome_user_data_dir: Path = Path(".runtime/chrome-profile")
     ego_script_dir: Path = Path(".runtime/ego-scripts")
     browser_headless: bool = True
+    browser_disable_gpu: bool = True
+    browser_pool_idle_seconds: float = Field(default=90.0, gt=0)
     patchright_channel: str = "chrome"
     camoufox_enabled: bool = True
     camoufox_python: Path = Path(".venv-camoufox312/Scripts/python.exe")

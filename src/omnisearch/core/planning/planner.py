@@ -191,14 +191,16 @@ class SearchPlanner:
         category_terms = {
             SourceCategory.ACADEMIC: "paper research",
             SourceCategory.CODE: "open source GitHub implementation",
+            SourceCategory.DOCUMENTATION: "official documentation reference",
             SourceCategory.PATENT: "patent",
             SourceCategory.COMMUNITY: "discussion limitations",
             SourceCategory.WEB: "official technical documentation",
         }
-        suffix = " ".join(
-            category_terms[item]
+        terms = [
+            category_terms.get(item, item.value.replace("_", " "))
             for item in sorted(sub_question.categories, key=lambda category: category.value)
-        )
+        ]
+        suffix = " ".join(term for term in terms if term)
         return f"{question} {suffix}".strip()
 
     @staticmethod

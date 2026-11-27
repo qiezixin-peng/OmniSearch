@@ -11,6 +11,7 @@ from omnisearch.providers.api.discovery import (
     YouTubeAdapter,
     YtDlpYouTubeAdapter,
 )
+from omnisearch.providers.api.documentation import MdnDocsAdapter, WikipediaAdapter
 from omnisearch.providers.api.github import GitHubSearchAdapter
 from omnisearch.providers.api.more import (
     CoreAdapter,
@@ -35,12 +36,14 @@ __all__ = [
     "HackerNewsAdapter",
     "HuggingFaceAdapter",
     "InternetArchiveAdapter",
+    "MdnDocsAdapter",
     "OpenAlexAdapter",
     "PrawRedditAdapter",
     "RedditAdapter",
     "RssHubAdapter",
     "SemanticScholarAdapter",
     "StackExchangeAdapter",
+    "WikipediaAdapter",
     "XSearchAdapter",
     "YtDlpYouTubeAdapter",
     "YouTubeAdapter",

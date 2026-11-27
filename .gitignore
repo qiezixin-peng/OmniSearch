@@ -16,3 +16,4 @@ build/
 *.sqlite3
 artifacts/
 .runtime/
+.aeg/

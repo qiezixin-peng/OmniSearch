@@ -1,4 +1,7 @@
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from omnisearch.config import Settings, get_settings
 from omnisearch.core.planning import SearchPlanner
@@ -25,11 +28,13 @@ from omnisearch.providers.api import (
     HackerNewsAdapter,
     HuggingFaceAdapter,
     InternetArchiveAdapter,
+    MdnDocsAdapter,
     OpenAlexAdapter,
     PrawRedditAdapter,
     RssHubAdapter,
     SemanticScholarAdapter,
     StackExchangeAdapter,
+    WikipediaAdapter,
     XSearchAdapter,
     YouTubeAdapter,
     YtDlpYouTubeAdapter,
@@ -46,12 +51,14 @@ from omnisearch.providers.browser import (
 )
 from omnisearch.providers.catalog import build_default_registry
 from omnisearch.providers.registry import SourceRegistry
+from omnisearch.security.url_validation import doh_cache_stats
 from omnisearch.services.acquisition import DocumentAcquisitionService
 from omnisearch.services.crawl import SiteCrawler
 from omnisearch.services.research import ResearchExecutionService
 from omnisearch.services.search import MultiSourceSearchService
 from omnisearch.storage.database import Database
 from omnisearch.storage.documents import DocumentRepository
+from omnisearch.storage.maintenance import RuntimeMaintenanceService
 from omnisearch.storage.objects import LocalObjectStore, S3ObjectStore
 from omnisearch.storage.repository import SqlResearchRepository
 from omnisearch.storage.telemetry import ProviderTelemetryRepository
@@ -71,12 +78,55 @@ class OmniRuntime:
     research: ResearchExecutionService
     jobs: JobQueue
     provider_telemetry: ProviderTelemetryRepository
+    maintenance: RuntimeMaintenanceService
+    _sticky_proxy: StickyProxyManager | None = field(default=None, repr=False)
+    _patchright: PatchrightFetcher | None = field(default=None, repr=False)
+    _scrapling: ScraplingFetcher | None = field(default=None, repr=False)
+    _chrome_user_data_dir: Path | None = field(default=None, repr=False)
+    _closers: tuple[Any, ...] = field(default=(), repr=False)
+
+    def active_chrome_profile_dirs(self) -> set[Path]:
+        active: set[Path] = set()
+        if self._patchright is not None:
+            active.update(self._patchright.active_profile_dirs())
+        if self._scrapling is not None:
+            active.update(self._scrapling.active_profile_dirs())
+        return active
+
+    def runtime_diagnostics(self) -> dict[str, Any]:
+        profile_count = 0
+        if self._chrome_user_data_dir is not None and self._chrome_user_data_dir.is_dir():
+            for source_dir in self._chrome_user_data_dir.iterdir():
+                if not source_dir.is_dir():
+                    continue
+                profile_count += sum(
+                    1 for entry in source_dir.iterdir() if entry.is_dir()
+                )
+        return {
+            "browser_pools": {
+                "scrapling": self._scrapling.pool_stats() if self._scrapling else {},
+                "patchright": self._patchright.pool_stats() if self._patchright else {},
+            },
+            "sticky_proxy": self._sticky_proxy.diagnostics() if self._sticky_proxy else {},
+            "doh_cache": doh_cache_stats(),
+            "chrome_profiles": {
+                "root": str(self._chrome_user_data_dir) if self._chrome_user_data_dir else None,
+                "profile_dirs": profile_count,
+            },
+        }
 
     def close(self) -> None:
         self.database.engine.dispose()
 
     async def aclose(self) -> None:
         await self.search.aclose()
+        closers = [
+            closer()
+            for resource in self._closers
+            if callable(closer := getattr(resource, "aclose", None))
+        ]
+        if closers:
+            await asyncio.gather(*closers, return_exceptions=True)
         self.close()
 
 
@@ -116,11 +166,17 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         controller_port=settings.sticky_proxy_controller_port,
         enabled=settings.sticky_proxy_enabled,
     )
-    scrapling = ScraplingFetcher(secret_resolver=sticky_proxy.resolve)
+    scrapling = ScraplingFetcher(
+        secret_resolver=sticky_proxy.resolve,
+        disable_gpu=settings.browser_disable_gpu,
+        pool_idle_seconds=settings.browser_pool_idle_seconds,
+    )
     patchright = PatchrightFetcher(
         channel=settings.patchright_channel,
         headless=settings.browser_headless,
+        disable_gpu=settings.browser_disable_gpu,
         secret_resolver=sticky_proxy.resolve,
+        pool_idle_seconds=settings.browser_pool_idle_seconds,
     )
     browser_fallbacks = [scrapling]
     camoufox_python = settings.camoufox_python.expanduser().resolve()
@@ -172,6 +228,8 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         "chrome_user_data_dir": str(settings.chrome_user_data_dir),
         "route_rotator": sticky_proxy.rotate,
         "route_identity": sticky_proxy.current_route,
+        "route_lease": sticky_proxy.use_route,
+        "proxy_url_resolver": sticky_proxy.proxy_url,
     }
     x_browser = XBrowserAdapter(
         **browser_adapter_options,
@@ -214,8 +272,14 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     crossref_adapter = CrossrefAdapter()
     rsshub_routes = [route.strip() for route in settings.rsshub_routes.split(",") if route.strip()]
     provider_adapters = [
-        GitHubSearchAdapter(token=github_token),
-        ArxivAdapter(index_fallback=openalex_adapter),
+        GitHubSearchAdapter(
+            token=github_token,
+            fallback_proxy_resolver=sticky_proxy.proxy_url,
+        ),
+        ArxivAdapter(
+            index_fallback=openalex_adapter,
+            fallback_proxy_resolver=sticky_proxy.proxy_url,
+        ),
         crossref_adapter,
         openalex_adapter,
         StackExchangeAdapter(),
@@ -229,6 +293,8 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         EuropePmcAdapter(),
         RssHubAdapter(base_url=settings.rsshub_base_url, routes=rsshub_routes),
         InternetArchiveAdapter(),
+        WikipediaAdapter(fallback_proxy_resolver=sticky_proxy.proxy_url),
+        MdnDocsAdapter(fallback_proxy_resolver=sticky_proxy.proxy_url),
         youtube_adapter,
         brave_adapter,
         GoogleBrowserAdapter(
@@ -282,6 +348,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         max_acquisition_concurrency=settings.acquisition_concurrency,
     )
     jobs = JobQueue(database)
+    maintenance = RuntimeMaintenanceService(database, settings.chrome_user_data_dir)
     return OmniRuntime(
         database=database,
         repository=repository,
@@ -294,4 +361,10 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         research=research,
         jobs=jobs,
         provider_telemetry=provider_telemetry,
+        maintenance=maintenance,
+        _sticky_proxy=sticky_proxy,
+        _patchright=patchright,
+        _scrapling=scrapling,
+        _chrome_user_data_dir=settings.chrome_user_data_dir,
+        _closers=(patchright, scrapling),
     )

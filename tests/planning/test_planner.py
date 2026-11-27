@@ -1,6 +1,11 @@
 import pytest
 
-from omnisearch.core.planning import SearchPlanner
+from omnisearch.core.planning import (
+    PlannedQuery,
+    PlannedSubQuestion,
+    ResearchPlan,
+    SearchPlanner,
+)
 from omnisearch.domain.enums import Channel, SourceCategory
 from omnisearch.domain.models import ResearchBudget
 from omnisearch.models import ModelResearchAnalysis, ProposedSubQuestion
@@ -142,3 +147,34 @@ async def test_model_gateway_can_add_structured_sub_questions() -> None:
     added = [item for item in plan.sub_questions if "扩频水印" in item.objective]
     assert len(added) == 1
     assert any(query.sub_question_id == added[0].id for query in plan.queries)
+
+
+def test_ensure_dual_channel_supports_documentation_category() -> None:
+    planner = SearchPlanner(build_default_registry(), require_dual_channel=True)
+    sub_question = PlannedSubQuestion(
+        objective="Read official Python asyncio docs",
+        categories={SourceCategory.DOCUMENTATION},
+        evidence_requirements=["official docs"],
+    )
+    plan = ResearchPlan(
+        question="Python asyncio",
+        original_language="en",
+        sub_questions=[sub_question],
+        queries=[
+            PlannedQuery(
+                sub_question_id=sub_question.id,
+                language="en",
+                query="python asyncio",
+                sources=["github"],
+                purpose="api discovery",
+            )
+        ],
+        budget=ResearchBudget(max_queries=10),
+    )
+
+    updated = planner.ensure_dual_channel(plan)
+
+    assert planner.channel_coverage(updated) == {Channel.API, Channel.BROWSER}
+    assert any(
+        "official documentation reference" in query.query for query in updated.queries
+    )

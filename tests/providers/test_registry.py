@@ -1,5 +1,7 @@
-from omnisearch.domain.enums import AdapterReliability, Channel, SourceCategory
+from omnisearch.domain.enums import AdapterReliability, Channel, SourceCategory, SourceRole
+from omnisearch.domain.models import ProviderCapabilities, SourceDefinition
 from omnisearch.providers.catalog import build_default_registry
+from omnisearch.providers.registry import SourceRegistry
 
 
 def test_default_pool_contains_required_sources() -> None:
@@ -53,3 +55,34 @@ def test_unconfigured_or_paid_only_sources_are_not_auto_selected() -> None:
     assert "x" not in enabled
     assert "reddit" not in enabled
     assert "youtube" in enabled
+
+
+def test_documentation_sources_registered_and_select_falls_back_to_web() -> None:
+    registry = build_default_registry()
+    doc_ids = {
+        source.source_id
+        for source in registry.list(category=SourceCategory.DOCUMENTATION)
+    }
+    assert {"wikipedia", "mdn"} <= doc_ids
+
+    web_only = SourceRegistry(
+        [
+            SourceDefinition(
+                source_id="google",
+                display_name="Google Search",
+                category=SourceCategory.WEB,
+                role=SourceRole.DISCOVERY,
+                adapters=[
+                    ProviderCapabilities(
+                        source_id="google",
+                        adapter_id="google_chrome",
+                        category=SourceCategory.WEB,
+                        channel=Channel.BROWSER,
+                        backend="scrapling_chrome",
+                    )
+                ],
+            )
+        ]
+    )
+    selected = web_only.select({SourceCategory.DOCUMENTATION})
+    assert [source.source_id for source in selected] == ["google"]

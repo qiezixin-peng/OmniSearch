@@ -1,3 +1,4 @@
+import asyncio
 import os
 import subprocess
 from contextlib import asynccontextmanager
@@ -142,7 +143,186 @@ async def test_patchright_can_bypass_rotating_system_proxy(tmp_path, monkeypatch
         pass
 
     assert playwright.chromium.options["args"] == [
+        "--disable-gpu",
         "--no-proxy-server",
         "--proxy-bypass-list=*",
         "--disable-quic",
     ]
+    await fetcher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_patchright_does_not_disable_proxy_when_explicit_proxy_is_configured(
+    tmp_path,
+) -> None:
+    fetcher = PatchrightFetcher(channel="chrome", headless=True)
+    request = FetchRequest(
+        url="https://duckduckgo.com/?q=test",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        bypass_system_proxy=True,
+        proxy_secret_ref="omnisearch://sticky-proxy",
+    )
+
+    options = fetcher._launch_options(
+        request,
+        tmp_path / "profile" / "patchright",
+        {"server": "http://127.0.0.1:17897"},
+    )
+
+    assert options["proxy"] == {"server": "http://127.0.0.1:17897"}
+    assert options["args"] == ["--disable-gpu", "--disable-quic"]
+
+
+def test_patchright_can_enable_gpu_when_disable_gpu_is_false(tmp_path) -> None:
+    fetcher = PatchrightFetcher(channel="chrome", headless=True, disable_gpu=False)
+    request = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+    )
+
+    options = fetcher._launch_options(
+        request,
+        tmp_path / "profile" / "patchright",
+        None,
+    )
+
+    assert "args" not in options
+
+
+@pytest.mark.asyncio
+async def test_patchright_pools_and_reuses_warm_context_across_fetches(
+    tmp_path, monkeypatch
+) -> None:
+    launches = 0
+    closes = 0
+    pages_created = 0
+    pages_closed = 0
+
+    class PooledPage(FakePage):
+        async def close(self):
+            nonlocal pages_closed
+            pages_closed += 1
+
+    class PooledContext:
+        pages: list[FakePage] = []
+
+        async def new_page(self):
+            nonlocal pages_created
+            pages_created += 1
+            return PooledPage()
+
+        async def close(self):
+            nonlocal closes
+            closes += 1
+
+    class CountingChromium:
+        async def launch_persistent_context(self, **_options):
+            nonlocal launches
+            launches += 1
+            return PooledContext()
+
+    class CountingPlaywright:
+        chromium = CountingChromium()
+
+    class FakeManager:
+        async def __aenter__(self):
+            return CountingPlaywright()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class FakePatchrightModule:
+        @staticmethod
+        def async_playwright():
+            return FakeManager()
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "patchright.async_api",
+        FakePatchrightModule(),
+    )
+    fetcher = PatchrightFetcher(channel="chrome", headless=True)
+    request = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+    )
+
+    first = await fetcher.fetch(request)
+    second = await fetcher.fetch(request)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert launches == 1
+    assert pages_created == 2
+    assert pages_closed == 2
+    assert closes == 0
+
+    await fetcher.aclose()
+    assert closes == 1
+
+
+@pytest.mark.asyncio
+async def test_patchright_active_idle_reaper_closes_context_without_new_requests(
+    tmp_path, monkeypatch
+) -> None:
+    launches = 0
+    closes = 0
+
+    class PooledPage(FakePage):
+        async def close(self):
+            return None
+
+    class PooledContext:
+        pages: list[FakePage] = []
+
+        async def new_page(self):
+            return PooledPage()
+
+        async def close(self):
+            nonlocal closes
+            closes += 1
+
+    class CountingChromium:
+        async def launch_persistent_context(self, **_options):
+            nonlocal launches
+            launches += 1
+            return PooledContext()
+
+    class CountingPlaywright:
+        chromium = CountingChromium()
+
+    class FakeManager:
+        async def __aenter__(self):
+            return CountingPlaywright()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class FakePatchrightModule:
+        @staticmethod
+        def async_playwright():
+            return FakeManager()
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "patchright.async_api",
+        FakePatchrightModule(),
+    )
+    fetcher = PatchrightFetcher(channel="chrome", headless=True, pool_idle_seconds=0.05)
+    request = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+    )
+
+    await fetcher.fetch(request)
+    assert launches == 1
+    assert closes == 0
+
+    await asyncio.sleep(0.2)
+    assert closes == 1
+
+    await fetcher.aclose()

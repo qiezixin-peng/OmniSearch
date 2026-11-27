@@ -449,3 +449,64 @@ async def test_rate_limit_start_times_are_serialized_even_with_provider_concurre
     assert len(starts) == 3
     assert starts[1] - starts[0] >= 0.015
     assert starts[2] - starts[1] >= 0.015
+
+
+@pytest.mark.asyncio
+async def test_transient_network_errors_require_four_failures_before_circuit_opens() -> None:
+    class CountingNetworkFailureAdapter(FakeAdapter):
+        calls = 0
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            self.calls += 1
+            raise ProviderError("NETWORK_ERROR", "connection reset", retryable=True)
+            yield  # pragma: no cover
+
+    adapter = CountingNetworkFailureAdapter("github")
+    service = MultiSourceSearchService([adapter])
+
+    for i in range(4):
+        response = await service.search(QuickSearchCommand(query=f"q-{i}", sources=["github"]))
+        assert response.failures[0].code == "NETWORK_ERROR"
+    assert adapter.calls == 4
+
+    blocked = await service.search(QuickSearchCommand(query="q-4", sources=["github"]))
+    assert blocked.failures[0].code == "CIRCUIT_OPEN"
+    assert adapter.calls == 4
+
+
+@pytest.mark.asyncio
+async def test_search_normalizes_source_aliases_before_dispatch() -> None:
+    google = FakeBrowserAdapter(
+        "google",
+        results=[
+            SearchResult(
+                source_id="google",
+                adapter_id="google_chrome",
+                channel=Channel.BROWSER,
+                result_type="web_page",
+                title="Python asyncio docs",
+                url="https://docs.python.org/3/library/asyncio.html",
+            )
+        ],
+    )
+    ddg = FakeBrowserAdapter(
+        "duckduckgo",
+        results=[
+            SearchResult(
+                source_id="duckduckgo",
+                adapter_id="duckduckgo_chrome",
+                channel=Channel.BROWSER,
+                result_type="web_page",
+                title="RealPython asyncio",
+                url="https://realpython.com/async-io-python/",
+            )
+        ],
+    )
+    service = MultiSourceSearchService([google, ddg])
+
+    response = await service.search(
+        QuickSearchCommand(query="asyncio", sources=["google_browser", "ddgs", "ddg"])
+    )
+
+    assert response.failures == []
+    assert [item.primary.source_id for item in response.results] == ["google", "duckduckgo"]

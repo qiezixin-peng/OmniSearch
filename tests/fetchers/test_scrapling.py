@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 
 import pytest
@@ -158,3 +159,190 @@ async def test_http_proxy_dictionary_is_normalized_for_curl_engine() -> None:
 
     assert captured["proxy"] == "http://127.0.0.1:17897"
     assert captured["proxy_auth"] == ("agent", "secret")
+
+
+@pytest.mark.asyncio
+async def test_scrapling_pools_and_reuses_stealthy_session_across_fetches(tmp_path) -> None:
+    started = 0
+    closed = 0
+    fetches: list[str] = []
+
+    class FakeStealthySession:
+        def __init__(self, **_kwargs) -> None:
+            self.kwargs = _kwargs
+
+        async def start(self) -> None:
+            nonlocal started
+            started += 1
+
+        async def fetch(self, url: str, **_kwargs):
+            fetches.append(url)
+            return FakeResponse(url=url, headers={"content-type": "text/html"})
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    fetcher = ScraplingFetcher(chrome_session_factory=FakeStealthySession)
+    request = FetchRequest(
+        url="https://example.com/search?q=test",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        retries=0,
+    )
+
+    first = await fetcher.fetch(request)
+    second = await fetcher.fetch(request)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert started == 1
+    assert len(fetches) == 2
+    assert closed == 0
+
+    await fetcher.aclose()
+    assert closed == 1
+
+
+@pytest.mark.asyncio
+async def test_scrapling_sanitizes_unsafe_gpu_flags_and_sets_device_scale_factor(
+    tmp_path,
+) -> None:
+    class FakeStealthySession:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self._browser_options = {
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--ignore-gpu-blocklist",
+                    "--run-all-compositor-stages-before-draw",
+                    "--disable-layer-tree-host-memory-pressure",
+                    "--disable-partial-raster",
+                    "--disable-checker-imaging",
+                    "--enable-surface-synchronization",
+                    "--disable-new-content-rendering-timeout",
+                ]
+            }
+            self.args_at_start: list[str] = []
+            captured.append(self)
+
+        async def start(self) -> None:
+            self.args_at_start = list(self._browser_options["args"])
+
+        async def fetch(self, url: str, **_kwargs):
+            return FakeResponse(url=url, headers={"content-type": "text/html"})
+
+        async def close(self) -> None:
+            return None
+
+    captured: list[FakeStealthySession] = []
+
+    fetcher = ScraplingFetcher(
+        chrome_session_factory=FakeStealthySession,
+        enable_session_pool=False,
+    )
+    await fetcher.fetch(
+        FetchRequest(
+            url="https://example.com",
+            mode=FetchMode.CHROME_MANAGED,
+            chrome_user_data_dir=str(tmp_path / "profile"),
+            retries=0,
+        )
+    )
+
+    assert len(captured) == 1
+    session = captured[0]
+    assert session.kwargs["additional_args"] == {"device_scale_factor": 1}
+    assert session.args_at_start == [
+        "--disable-blink-features=AutomationControlled",
+        "--disable-gpu",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scrapling_closes_pages_after_pooled_fetch_while_reusing_session(
+    tmp_path,
+) -> None:
+    started = 0
+    pages_closed = 0
+    closed = 0
+
+    class FakeStealthySession:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def start(self) -> None:
+            nonlocal started
+            started += 1
+
+        async def fetch(self, url: str, **_kwargs):
+            return FakeResponse(url=url, headers={"content-type": "text/html"})
+
+        async def close_pages(self) -> None:
+            nonlocal pages_closed
+            pages_closed += 1
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    fetcher = ScraplingFetcher(chrome_session_factory=FakeStealthySession)
+    request = FetchRequest(
+        url="https://example.com/search?q=test",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        retries=0,
+    )
+
+    await fetcher.fetch(request)
+    await fetcher.fetch(request)
+
+    assert started == 1
+    assert pages_closed == 2
+    assert closed == 0
+
+    await fetcher.aclose()
+    assert closed == 1
+
+
+@pytest.mark.asyncio
+async def test_scrapling_active_idle_reaper_closes_session_without_new_requests(
+    tmp_path,
+) -> None:
+    started = 0
+    closed = 0
+
+    class FakeStealthySession:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def start(self) -> None:
+            nonlocal started
+            started += 1
+
+        async def fetch(self, url: str, **_kwargs):
+            return FakeResponse(url=url, headers={"content-type": "text/html"})
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    fetcher = ScraplingFetcher(
+        chrome_session_factory=FakeStealthySession,
+        pool_idle_seconds=0.05,
+    )
+    request = FetchRequest(
+        url="https://example.com/search?q=idle",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        retries=0,
+    )
+
+    await fetcher.fetch(request)
+    assert started == 1
+    assert closed == 0
+
+    await asyncio.sleep(0.2)
+    assert closed == 1
+
+    await fetcher.aclose()
