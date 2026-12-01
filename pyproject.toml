@@ -12,8 +12,10 @@ license = { text = "Proprietary" }
 authors = [{ name = "OmniSearch Team" }]
 dependencies = [
   "alembic>=1.14,<2",
+  "cssselect>=1.2,<2",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
+  "lxml>=5,<7",
   "mcp>=2,<3",
   "opentelemetry-api>=1.30,<2",
   "pymupdf>=1.26,<2",
