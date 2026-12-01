@@ -1,0 +1,85 @@
+name: Scheduled Health Check
+
+on:
+  schedule:
+    - cron: "0 1 * * 1" # 每周一北京时间 09:00
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.checks.outputs.status }}
+      summary: ${{ steps.checks.outputs.summary }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run quality and test health checks
+        id: checks
+        shell: bash
+        run: |
+          set +e
+          summary_lines=""
+          failed=0
+
+          run_step() {
+            local label="$1"
+            shift
+            echo "::group::$label"
+            local out
+            out=$("$@" 2>&1)
+            local rc=$?
+            printf '%s\n' "$out"
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              summary_lines+="- ✅ \`$label\` 通过"$'\n'
+            else
+              failed=1
+              local tail_out
+              tail_out=$(printf '%s\n' "$out" | tail -n 10 | tr '\r' ' ')
+              summary_lines+="- ❌ \`$label\` 失败 (exit $rc)"$'\n'
+              if [ -n "$tail_out" ]; then
+                summary_lines+='```text'$'\n'"$tail_out"$'\n''```'$'\n'
+              fi
+            fi
+          }
+
+          run_step "ruff check src tests" ruff check src tests
+          run_step "pytest -q" pytest -q
+
+          if [ "$failed" -eq 0 ]; then
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=failure" >> "$GITHUB_OUTPUT"
+          fi
+
+          {
+            echo "summary<<EOF_HEALTH_SUMMARY_9F2A"
+            printf '%s' "$summary_lines"
+            echo "EOF_HEALTH_SUMMARY_9F2A"
+          } >> "$GITHUB_OUTPUT"
+
+          exit "$failed"
+
+  report-alert:
+    needs: health-check
+    if: ${{ always() && needs.health-check.result != 'cancelled' }}
+    permissions:
+      issues: write
+      contents: read
+    uses: qiezixin-peng/automation-kit/.github/workflows/ops-alert-upsert.yml@main
+    with:
+      alert_key: omnisearch-weekly-health
+      alert_title: "OmniSearch 每周健康巡检失败"
+      check_status: ${{ needs.health-check.result == 'success' && needs.health-check.outputs.status == 'success' && 'success' || 'failure' }}
+      summary: ${{ needs.health-check.outputs.summary || '巡检环境安装或前置步骤执行失败，请查看运行日志。' }}
+      run_url: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

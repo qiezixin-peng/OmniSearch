@@ -14,6 +14,7 @@ modules:
       - .env.example
       - alembic.ini
       - requirements*.lock
+      - .github/**
     depends_on: []
     criticality: high
 
