@@ -233,3 +233,31 @@ def test_office_security_limits_streaming_cap_dedup_cols_and_traversal(monkeypat
     assert "SECRET" not in text
     assert "HugeCol" not in text
     assert meta["truncated"] is True
+
+
+def test_pptx_deduplicates_duplicate_slide_entries() -> None:
+    import warnings
+
+    slide_xml = (
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Only Once</a:t>"
+        "</a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    )
+    buf = BytesIO()
+    with (
+        warnings.catch_warnings(),
+        zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf,
+    ):
+        warnings.simplefilter("ignore", UserWarning)
+        zf.writestr(
+            "ppt/presentation.xml",
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>',
+        )
+        zf.writestr("ppt/slides/slide1.xml", slide_xml)
+        zf.writestr("ppt/slides/slide1.xml", slide_xml)
+
+    text, pages, meta = extract_office(buf.getvalue(), fmt="pptx")
+    assert len(pages) == 1
+    assert text.count("## Slide 1") == 1
+    assert meta["section_count"] == 1

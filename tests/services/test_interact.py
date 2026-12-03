@@ -520,3 +520,138 @@ async def test_context_route_redirect_hop_and_ego_ipv6_ula_blocking(
         )
     assert ctx.route_registered is True
     assert ctx.closed is True
+
+
+@pytest.mark.asyncio
+async def test_resumed_session_precheck_and_post_backend_store_failure_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from types import ModuleType
+
+    async def check_url(url: str) -> None:
+        if (urlsplit(url).hostname or "").lower() == "127.0.0.1":
+            raise UnsafeUrlError("private address: 127.0.0.1")
+
+    monkeypatch.setattr("omnisearch.services.interact.validate_public_url", check_url)
+    database, docs = _setup_interact_db(tmp_path)
+
+    actions_called: list[str] = []
+    created_contexts: list[object] = []
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+
+        async def route(self, _pat: str, _handler) -> None:
+            return None
+
+        async def goto(self, url: str, **_kwargs) -> None:
+            self.url = url
+
+        async def click(self, sel: str, **_kwargs) -> None:
+            actions_called.append(sel)
+
+        async def evaluate(self, script: str, *_args):
+            if "finalUrl" in script:
+                return {
+                    "finalUrl": self.url,
+                    "title": "Portal",
+                    "contentType": "text/html",
+                    "html": "<html><body><p>Body text</p></body></html>",
+                    "text": "Body text",
+                }
+            return None
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [_FakePage()]
+            self.closed = False
+            created_contexts.append(self)
+
+        async def new_page(self):
+            return self.pages[0]
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeChromium:
+        async def launch_persistent_context(self, *_args, **_kwargs):
+            return _FakeCtx()
+
+    class _FakePlaywright:
+        chromium = _FakeChromium()
+
+    class _FakeManager:
+        async def __aenter__(self):
+            return _FakePlaywright()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    fake_pkg = ModuleType("patchright")
+    fake_api = ModuleType("patchright.async_api")
+    fake_api.async_playwright = lambda: _FakeManager()
+    fake_pkg.async_api = fake_api
+    monkeypatch.setitem(sys.modules, "patchright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "patchright.async_api", fake_api)
+
+    async def offline_ego(_args):
+        return 1, "", "ego offline"
+
+    ego = EgoBrowserFetcher(tmp_path / "ego-scripts", runner=offline_ego)
+    resumed_script = ego._render_interact_script(
+        url=None,
+        actions=[{"type": "click", "selector": "#next"}],
+        ego_task_space_id=10,
+        task_name="t",
+        timeout_ms=5_000,
+        keep_session=True,
+        close_session=False,
+    )
+    assert "observedNavUrls" in resumed_script
+    assert "routeTarget" in resumed_script
+    assert "} else {\n    await assertSafeState();\n  }" in resumed_script
+
+    service = PageInteractionService(ego, docs, tmp_path / "profiles")
+    try:
+        res = await service.interact(
+            PageInteractRequest(
+                url="https://example.com/start",
+                session_id="sess-drift",
+                keep_session=True,
+            )
+        )
+        assert res.session_id == "sess-drift"
+        # Simulate user/idle drift onto a loopback page before resumed action 0
+        service._sessions["sess-drift"].page.url = "http://127.0.0.1:8000/admin"
+        with pytest.raises(UnsafeUrlError, match="127.0.0.1"):
+            await service.interact(
+                PageInteractRequest(
+                    session_id="sess-drift",
+                    actions=[PageAction(type="click", selector="#secret")],
+                )
+            )
+        assert actions_called == []
+        assert created_contexts[0].closed is True
+        assert "sess-drift" not in service._sessions
+
+        # Post-backend documents.store failure must still close newly created context
+        monkeypatch.setattr(
+            docs,
+            "store",
+            lambda _doc: (_ for _ in ()).throw(RuntimeError("disk full")),
+        )
+        with pytest.raises(RuntimeError, match="disk full"):
+            await service.interact(
+                PageInteractRequest(
+                    url="https://example.com/ok",
+                    session_id="sess-store-fail",
+                    keep_session=True,
+                )
+            )
+        assert created_contexts[-1].closed is True
+        assert "sess-store-fail" not in service._sessions
+    finally:
+        await service.aclose()
+        database.engine.dispose()

@@ -254,12 +254,14 @@ async def run_patchright_session(
         )
 
     assert session is not None
-    if session.route_guard is not None:
-        session.route_guard.last_error = None
-        session.route_guard.observed_nav_urls.clear()
     page = session.page
     outputs: list[dict[str, Any]] = []
     try:
+        if url is None:
+            await _assert_page_safe(page, session.route_guard, url_validator)
+        if session.route_guard is not None:
+            session.route_guard.last_error = None
+            session.route_guard.observed_nav_urls.clear()
         if url is not None:
             await url_validator(url)
             await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
@@ -396,6 +398,38 @@ async def finalize_session_state(
                 session_id=session_id,
                 backend="ego",
                 last_url=final_url,
+                ego_task_space_id=payload.get("taskSpaceId"),
+            ),
+            ego_fetcher,
+        )
+
+
+async def cleanup_failed_new_session(
+    *,
+    sessions: dict[str, InteractSession],
+    session_id: str,
+    existing: InteractSession | None,
+    backend: Literal["ego", "patchright"],
+    payload: dict[str, Any],
+    live_patchright: InteractSession | None,
+    ego_fetcher: Any,
+) -> None:
+    """Release newly allocated session resources if post-backend extraction fails."""
+    if existing is not None:
+        return
+    if live_patchright is not None and live_patchright is not sessions.get(session_id):
+        await close_interact_entry(live_patchright, ego_fetcher)
+    if (
+        backend == "ego"
+        and not payload.get("closedInScript", True)
+        and payload.get("taskSpaceId") is not None
+        and session_id not in sessions
+    ):
+        await close_interact_entry(
+            InteractSession(
+                session_id=session_id,
+                backend="ego",
+                last_url="",
                 ego_task_space_id=payload.get("taskSpaceId"),
             ),
             ego_fetcher,

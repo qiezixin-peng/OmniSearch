@@ -11,6 +11,7 @@ from omnisearch.security import UnsafeUrlError, validate_public_url
 from omnisearch.services.acquisition import AcquiredDocument
 from omnisearch.services.interact_backends import (
     InteractSession,
+    cleanup_failed_new_session,
     cleanup_unsafe_session,
     close_interact_entry,
     evict_oldest_session,
@@ -181,76 +182,94 @@ class PageInteractionService:
                     action_dicts=action_dicts,
                 )
             except UnsafeUrlError as error:
-                await self._cleanup_on_unsafe_url(
+                await cleanup_unsafe_session(
+                    sessions=self._sessions,
                     session_id=session_id,
                     existing=existing,
                     live_patchright=live_patchright,
                     ego_task_space_id=getattr(error, "ego_task_space_id", None),
+                    ego_fetcher=self.ego_fetcher,
                 )
                 raise
 
-            final_url = str(
-                payload.get("finalUrl")
-                or (str(request.url) if request.url else existing.last_url)
-            )
             try:
+                final_url = str(
+                    payload.get("finalUrl")
+                    or (str(request.url) if request.url else existing.last_url)
+                )
                 await validate_public_url(final_url)
+
+                raw_html = str(payload.get("html") or "")
+                fallback_text = str(payload.get("text") or "")
+                from omnisearch.extractors.html import extract_html, extract_links
+
+                text, html_meta = (
+                    extract_html(raw_html, fallback_text)
+                    if raw_html.strip()
+                    else (fallback_text.strip(), {})
+                )
+                title = payload.get("title") or html_meta.get("title")
+                handoff_required = bool(
+                    request.handoff_to_user
+                    or _looks_like_challenge_or_login(title, text, raw_html)
+                )
+                links = extract_links(raw_html, final_url) if raw_html.strip() else []
+                document = AcquiredDocument(
+                    url=request.url or final_url,
+                    final_url=final_url,
+                    content_type=payload.get("contentType") or "text/html",
+                    acquisition_mode=f"interact_{backend}",
+                    text=text,
+                    metadata={
+                        **html_meta,
+                        "title": title,
+                        "engine": f"interact_{backend}",
+                        "session_id": session_id,
+                        "links": links,
+                    },
+                )
+                stored = (
+                    self.documents.store(document)
+                    if request.store_document and text
+                    else None
+                )
+
+                await finalize_session_state(
+                    sessions=self._sessions,
+                    max_sessions=self.max_sessions,
+                    ego_fetcher=self.ego_fetcher,
+                    session_id=session_id,
+                    backend=backend,
+                    final_url=final_url,
+                    payload=payload,
+                    existing=existing,
+                    live_patchright=live_patchright,
+                    should_keep=(request.keep_session or handoff_required)
+                    and not request.close_session,
+                )
             except UnsafeUrlError:
-                await self._cleanup_on_unsafe_url(
+                await cleanup_unsafe_session(
+                    sessions=self._sessions,
                     session_id=session_id,
                     existing=existing,
                     live_patchright=live_patchright,
                     ego_task_space_id=(
                         payload.get("taskSpaceId") if backend == "ego" else None
                     ),
+                    ego_fetcher=self.ego_fetcher,
                 )
                 raise
-
-            raw_html = str(payload.get("html") or "")
-            fallback_text = str(payload.get("text") or "")
-            from omnisearch.extractors.html import extract_html, extract_links
-
-            text, html_meta = (
-                extract_html(raw_html, fallback_text)
-                if raw_html.strip()
-                else (fallback_text.strip(), {})
-            )
-            title = payload.get("title") or html_meta.get("title")
-            handoff_required = bool(
-                request.handoff_to_user
-                or _looks_like_challenge_or_login(title, text, raw_html)
-            )
-            links = extract_links(raw_html, final_url) if raw_html.strip() else []
-            document = AcquiredDocument(
-                url=request.url or final_url,
-                final_url=final_url,
-                content_type=payload.get("contentType") or "text/html",
-                acquisition_mode=f"interact_{backend}",
-                text=text,
-                metadata={
-                    **html_meta,
-                    "title": title,
-                    "engine": f"interact_{backend}",
-                    "session_id": session_id,
-                    "links": links,
-                },
-            )
-            stored = (
-                self.documents.store(document)
-                if request.store_document and text
-                else None
-            )
-
-            await self._finalize_session_state(
-                session_id=session_id,
-                backend=backend,
-                final_url=final_url,
-                payload=payload,
-                existing=existing,
-                live_patchright=live_patchright,
-                should_keep=(request.keep_session or handoff_required)
-                and not request.close_session,
-            )
+            except BaseException:
+                await cleanup_failed_new_session(
+                    sessions=self._sessions,
+                    session_id=session_id,
+                    existing=existing,
+                    backend=backend,
+                    payload=payload,
+                    live_patchright=live_patchright,
+                    ego_fetcher=self.ego_fetcher,
+                )
+                raise
 
             outputs = list(payload.get("actionOutputs") or [])
             return PageInteractResult(
@@ -318,47 +337,6 @@ class PageInteractionService:
             close_session=request.close_session,
         )
         return "patchright", payload, live_patchright
-
-    async def _cleanup_on_unsafe_url(
-        self,
-        *,
-        session_id: str,
-        existing: InteractSession | None,
-        live_patchright: InteractSession | None,
-        ego_task_space_id: int | None,
-    ) -> None:
-        await cleanup_unsafe_session(
-            sessions=self._sessions,
-            session_id=session_id,
-            existing=existing,
-            live_patchright=live_patchright,
-            ego_task_space_id=ego_task_space_id,
-            ego_fetcher=self.ego_fetcher,
-        )
-
-    async def _finalize_session_state(
-        self,
-        *,
-        session_id: str,
-        backend: Literal["ego", "patchright"],
-        final_url: str,
-        payload: dict[str, Any],
-        existing: InteractSession | None,
-        live_patchright: InteractSession | None,
-        should_keep: bool,
-    ) -> None:
-        await finalize_session_state(
-            sessions=self._sessions,
-            max_sessions=self.max_sessions,
-            ego_fetcher=self.ego_fetcher,
-            session_id=session_id,
-            backend=backend,
-            final_url=final_url,
-            payload=payload,
-            existing=existing,
-            live_patchright=live_patchright,
-            should_keep=should_keep,
-        )
 
     @staticmethod
     def _choose_backend(

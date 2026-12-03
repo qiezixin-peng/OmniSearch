@@ -311,9 +311,11 @@ def _extract_pptx(
     budget: ReadBudget,
 ) -> tuple[str, list[str], dict[str, Any]]:
     slide_entries: list[tuple[int, str, str]] = []
+    seen_slides: set[str] = set()
     for name in zf.namelist():
         matched = _SLIDE_INDEX_RE.match(name)
-        if matched:
+        if matched and name not in seen_slides:
+            seen_slides.add(name)
             slide_entries.append((int(matched.group(1)), matched.group(1), name))
     slide_entries.sort(key=lambda item: item[0])
     truncated = len(slide_entries) > _MAX_PPTX_SLIDES

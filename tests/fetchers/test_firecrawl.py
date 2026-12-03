@@ -234,3 +234,30 @@ async def test_firecrawl_scrape_caps_extracted_links(monkeypatch) -> None:
     doc = await fetcher.fetch(FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL))
     assert len(doc.metadata["links"]) == 500
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_scrape_ignores_non_list_links_payload(monkeypatch) -> None:
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.fetchers.firecrawl.validate_public_url", allow)
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Clean",
+                    "links": "https://example.com/unexpected-string",
+                    "metadata": {"sourceURL": "https://example.com"},
+                },
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fetcher = FirecrawlFetcher(api_key="fc-key", client=client)
+    doc = await fetcher.fetch(FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL))
+    assert doc.metadata["links"] == []
+    await client.aclose()

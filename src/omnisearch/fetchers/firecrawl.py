@@ -138,7 +138,9 @@ class FirecrawlFetcher(ContentFetcher):
         raw_html = data.get("html") if isinstance(data.get("html"), str) else None
         raw_links: list[str] = []
         seen_links: set[str] = set()
-        for scanned, item in enumerate(data.get("links") or []):
+        raw_links_payload = data.get("links")
+        link_items = raw_links_payload if isinstance(raw_links_payload, list) else []
+        for scanned, item in enumerate(link_items):
             if len(raw_links) >= _MAX_SCRAPE_LINKS or scanned >= _MAX_RAW_LINK_SCAN:
                 break
             if not isinstance(item, str):
