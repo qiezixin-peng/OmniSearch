@@ -91,6 +91,8 @@ def test_extract_links_skips_bad_ports_and_preserves_ipv6_and_body_article_fallb
     links = extract_links(
         '<a href="https://example.com:bad/x">bad</a>'
         '<a href="https://example.com:99999/y">oob</a>'
+        '<a href="http://[invalid">badv6</a>'
+        '<a href="http://[::1/foo">badv6b</a>'
         '<a href="http://[2001:db8::1]:8080/v1?utm_source=x">v6</a>'
         '<a href="https://[2001:db8::1]:443/default">v6d</a>',
         "https://example.com",

@@ -76,6 +76,11 @@ class PageInteractRequest(StrictModel):
     def validate_target(self) -> "PageInteractRequest":
         if self.url is None and not self.session_id:
             raise ValueError("either url or session_id is required")
+        if self.session_id is not None:
+            from omnisearch.services.interact_backends import _WINDOWS_RESERVED_NAMES
+
+            if self.session_id.upper() in _WINDOWS_RESERVED_NAMES:
+                raise ValueError("invalid interact session_id")
         return self
 
 

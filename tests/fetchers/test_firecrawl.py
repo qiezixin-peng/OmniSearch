@@ -207,3 +207,30 @@ async def test_firecrawl_self_hosted_filters_links_checks_meta_url_and_wraps_err
             FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
         )
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_scrape_caps_extracted_links(monkeypatch) -> None:
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.fetchers.firecrawl.validate_public_url", allow)
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Clean",
+                    "links": [f"https://example.com/p/{i}" for i in range(600)],
+                    "metadata": {"sourceURL": "https://example.com"},
+                },
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    fetcher = FirecrawlFetcher(api_key="fc-key", client=client)
+    doc = await fetcher.fetch(FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL))
+    assert len(doc.metadata["links"]) == 500
+    await client.aclose()

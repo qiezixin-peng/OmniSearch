@@ -47,13 +47,13 @@ class SiteMapReport(StrictModel):
 
 
 def _canonicalize_url(raw_url: str) -> str | None:
-    parts = urlsplit(raw_url.strip())
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"} or not parts.hostname:
-        return None
-    raw_host = parts.hostname.lower()
-    host = f"[{raw_host}]" if ":" in raw_host else raw_host
     try:
+        parts = urlsplit(raw_url.strip())
+        scheme = parts.scheme.lower()
+        if scheme not in {"http", "https"} or not parts.hostname:
+            return None
+        raw_host = parts.hostname.lower()
+        host = f"[{raw_host}]" if ":" in raw_host else raw_host
         port = parts.port
     except ValueError:
         return None
@@ -354,7 +354,10 @@ class SiteMapper:
 
     @staticmethod
     def _host_allowed(url: str, seed_host: str, include_subdomains: bool) -> bool:
-        host = (urlsplit(url).hostname or "").lower()
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return False
         if not host:
             return False
         if host == seed_host:

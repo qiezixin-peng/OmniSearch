@@ -10,6 +10,8 @@ from omnisearch.security import UnsafeUrlError, validate_public_url
 _DEFAULT_CLOUD_URL = "https://api.firecrawl.dev"
 _CLOUD_HOST = "api.firecrawl.dev"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_SCRAPE_LINKS = 500
+_MAX_RAW_LINK_SCAN = 2000
 
 
 class FirecrawlUnavailable(RuntimeError):
@@ -136,7 +138,9 @@ class FirecrawlFetcher(ContentFetcher):
         raw_html = data.get("html") if isinstance(data.get("html"), str) else None
         raw_links: list[str] = []
         seen_links: set[str] = set()
-        for item in data.get("links") or []:
+        for scanned, item in enumerate(data.get("links") or []):
+            if len(raw_links) >= _MAX_SCRAPE_LINKS or scanned >= _MAX_RAW_LINK_SCAN:
+                break
             if not isinstance(item, str):
                 continue
             candidate = item.strip()
@@ -193,7 +197,10 @@ class FirecrawlFetcher(ContentFetcher):
 
         validated: list[str] = []
         seen: set[str] = set()
-        for entry in raw_links:
+        max_scan = max(limit * 3, _MAX_RAW_LINK_SCAN)
+        for scanned, entry in enumerate(raw_links):
+            if len(validated) >= limit or scanned >= max_scan:
+                break
             candidate = entry.get("url") if isinstance(entry, dict) else entry
             if not isinstance(candidate, str) or not candidate.strip():
                 continue

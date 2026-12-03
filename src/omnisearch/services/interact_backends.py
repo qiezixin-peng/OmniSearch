@@ -3,19 +3,30 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from omnisearch.security import UnsafeUrlError
 
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
 UrlValidator = Callable[[str], Awaitable[None]]
 
 
 @dataclass
 class _RouteGuard:
     last_error: UnsafeUrlError | None = None
+    observed_nav_urls: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -35,9 +46,9 @@ class InteractSession:
 
 def resolve_interact_profile_dir(chrome_profile_root: Path, session_id: str) -> Path:
     """Resolve and strictly confine a Patchright interaction profile path."""
-    if not _SESSION_ID_RE.fullmatch(session_id):
+    if not _SESSION_ID_RE.fullmatch(session_id) or session_id.upper() in _WINDOWS_RESERVED_NAMES:
         raise ValueError("session_id must match ^[A-Za-z0-9_-]{1,64}$")
-    base = (Path(chrome_profile_root) / "interact").resolve()
+    base = (Path(chrome_profile_root).expanduser() / "interact").resolve()
     profile_dir = (base / session_id).resolve()
     if profile_dir == base or not profile_dir.is_relative_to(base):
         raise ValueError("invalid interact profile directory")
@@ -94,13 +105,36 @@ def _install_route_guard(
     return _handle_route
 
 
+def _attach_request_observer(target: Any, guard: _RouteGuard) -> None:
+    on_method = getattr(target, "on", None)
+    if not callable(on_method):
+        return
+
+    def _on_request(req: Any) -> None:
+        is_nav_attr = getattr(req, "is_navigation_request", False)
+        is_nav = bool(is_nav_attr() if callable(is_nav_attr) else is_nav_attr)
+        resource_type = str(getattr(req, "resource_type", "") or "")
+        if not (is_nav or resource_type == "document"):
+            return
+        req_url = str(getattr(req, "url", "") or "")
+        if req_url:
+            guard.observed_nav_urls.append(req_url)
+
+    on_method("request", _on_request)
+
+
 async def _assert_page_safe(
     page: Any,
     guard: _RouteGuard | None,
     url_validator: UrlValidator,
 ) -> None:
-    if guard is not None and guard.last_error is not None:
-        raise guard.last_error
+    if guard is not None:
+        if guard.last_error is not None:
+            raise guard.last_error
+        while guard.observed_nav_urls:
+            seen_url = guard.observed_nav_urls.pop(0)
+            if seen_url and seen_url != "about:blank":
+                await url_validator(seen_url)
     current_url = str(getattr(page, "url", "") or "")
     if current_url and current_url != "about:blank":
         await url_validator(current_url)
@@ -194,7 +228,13 @@ async def run_patchright_session(
             )
             page = context.pages[0] if context.pages else await context.new_page()
             guard = _RouteGuard()
-            await page.route("**/*", _install_route_guard(page, guard, url_validator))
+            handler = _install_route_guard(page, guard, url_validator)
+            if callable(getattr(context, "route", None)):
+                await context.route("**/*", handler)
+                _attach_request_observer(context, guard)
+            else:
+                await page.route("**/*", handler)
+                _attach_request_observer(page, guard)
         except BaseException:
             if context is not None:
                 with suppress(Exception):
@@ -216,6 +256,7 @@ async def run_patchright_session(
     assert session is not None
     if session.route_guard is not None:
         session.route_guard.last_error = None
+        session.route_guard.observed_nav_urls.clear()
     page = session.page
     outputs: list[dict[str, Any]] = []
     try:

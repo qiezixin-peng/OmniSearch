@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,13 +30,11 @@ _JS_PUBLIC_URL_HELPERS = """function isPrivateIp4(host) {
     || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
 }
 function isUnsafeHost(hostname) {
-  const h = hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+  const h = hostname.replace(/^\\[|\\]$/g, "").replace(/\\.+$/, "").toLowerCase();
   if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
   if (h.endsWith(".internal") || isPrivateIp4(h)) return true;
   if (h.includes(":")) {
-    return ["::", "::1", "fe80:", "fc", "fd", "::ffff:"].some(
-      (p) => h === p || (p.length > 2 && h.startsWith(p))
-    );
+    return h === "::" || h === "::1" || /^(fe[89ab]|f[cd]|ff|::ffff:)/.test(h);
   }
   return !h.includes(".");
 }
@@ -419,20 +418,24 @@ try {{
             else:
                 stdout, stderr = await coro
         except TimeoutError:
-            process.terminate()
+            with suppress(ProcessLookupError):
+                process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=3)
             except TimeoutError:
-                process.kill()
+                with suppress(ProcessLookupError):
+                    process.kill()
                 await process.wait()
             raise EgoBrowserUnavailable("ego-browser execution timed out") from None
         except BaseException:
             if process.returncode is None:
-                process.terminate()
+                with suppress(ProcessLookupError):
+                    process.terminate()
                 try:
                     await asyncio.wait_for(process.wait(), timeout=3)
                 except TimeoutError:
-                    process.kill()
+                    with suppress(ProcessLookupError):
+                        process.kill()
                     await process.wait()
             raise
         return (

@@ -217,13 +217,13 @@ def extract_links(raw_html: str, base_url: str, *, limit: int = 500) -> list[str
         href = (node.attributes.get("href") or "").strip()
         if not href:
             continue
-        absolute = urljoin(base_url, href)
-        parts = urlsplit(absolute)
-        if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
-            continue
-        raw_host = parts.hostname.lower()
-        host = f"[{raw_host}]" if ":" in raw_host else raw_host
         try:
+            absolute = urljoin(base_url, href)
+            parts = urlsplit(absolute)
+            if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+                continue
+            raw_host = parts.hostname.lower()
+            host = f"[{raw_host}]" if ":" in raw_host else raw_host
             port = parts.port
         except ValueError:
             continue

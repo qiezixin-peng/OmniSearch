@@ -165,7 +165,7 @@ def test_session_id_rejects_path_traversal() -> None:
 
     from omnisearch.services.interact_backends import resolve_interact_profile_dir
 
-    for bad_id in ("../../../dir", "D:/foo/bar", "a/b", "a..b"):
+    for bad_id in ("../../../dir", "D:/foo/bar", "a/b", "a..b", "CON", "nul", "sess\n1"):
         with pytest.raises(ValidationError):
             PageInteractRequest(url="https://example.com", session_id=bad_id)
         with pytest.raises(ValueError):
@@ -413,3 +413,110 @@ async def test_ego_run_process_enforces_timeout_and_challenge_finish_guard(
             [sys.executable, "-c", "import time; time.sleep(5)"],
             timeout_seconds=0.1,
         )
+
+
+@pytest.mark.asyncio
+async def test_context_route_redirect_hop_and_ego_ipv6_ula_blocking(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+    from types import ModuleType
+
+    from omnisearch.fetchers.ego import _JS_PUBLIC_URL_HELPERS
+    from omnisearch.services.interact_backends import run_patchright_session
+
+    assert "/^(fe[89ab]|f[cd]|ff|::ffff:)/" in _JS_PUBLIC_URL_HELPERS
+    if node_bin := shutil.which("node"):
+        js_probe = (
+            f"{_JS_PUBLIC_URL_HELPERS}\n"
+            "for (const u of ['http://[fc00::1]/', 'http://[fd12::1]/', "
+            "'http://[ff02::1]/', 'http://localhost./', 'http://svc.internal./']) {\n"
+            "  let blocked = false;\n"
+            "  try { assertPublicPageUrl(u); } catch { blocked = true; }\n"
+            "  if (!blocked) throw new Error('Expected block: ' + u);\n"
+            "}\n"
+            "assertPublicPageUrl('https://example.com/ok');\n"
+        )
+        proc = subprocess.run([node_bin, "-e", js_probe], check=False, capture_output=True)
+        assert proc.returncode == 0, proc.stderr.decode()
+
+    async def check_url(url: str) -> None:
+        if (urlsplit(url).hostname or "").lower() == "127.0.0.1":
+            raise UnsafeUrlError("private address: 127.0.0.1")
+
+    class _FakeReq:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.resource_type = "document"
+
+        def is_navigation_request(self) -> bool:
+            return True
+
+    class _FakePage:
+        def __init__(self, ctx) -> None:
+            self.url = "about:blank"
+            self._ctx = ctx
+
+        async def goto(self, url: str, **_kwargs) -> None:
+            for cb in self._ctx.listeners:
+                cb(_FakeReq(url))
+                cb(_FakeReq("http://127.0.0.1:8000/internal-hop"))
+                cb(_FakeReq("https://example.com/final"))
+            self.url = "https://example.com/final"
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [_FakePage(self)]
+            self.listeners = []
+            self.closed = False
+            self.route_registered = False
+
+        async def route(self, _pat: str, _handler) -> None:
+            self.route_registered = True
+
+        def on(self, event: str, cb) -> None:
+            if event == "request":
+                self.listeners.append(cb)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    ctx = _FakeCtx()
+
+    class _FakeChromium:
+        async def launch_persistent_context(self, *_args, **_kwargs):
+            return ctx
+
+    class _FakePlaywright:
+        chromium = _FakeChromium()
+
+    class _FakeManager:
+        async def __aenter__(self):
+            return _FakePlaywright()
+
+        async def __aexit__(self, *_args):
+            return None
+
+    fake_pkg = ModuleType("patchright")
+    fake_api = ModuleType("patchright.async_api")
+    fake_api.async_playwright = lambda: _FakeManager()
+    fake_pkg.async_api = fake_api
+    monkeypatch.setitem(sys.modules, "patchright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "patchright.async_api", fake_api)
+
+    with pytest.raises(UnsafeUrlError, match="127.0.0.1"):
+        await run_patchright_session(
+            session_id="sess-hop",
+            existing=None,
+            chrome_profile_root=tmp_path / "profiles",
+            headless=True,
+            patchright_channel="chrome",
+            url="https://example.com/start",
+            actions=[],
+            timeout_ms=5_000,
+            url_validator=check_url,
+        )
+    assert ctx.route_registered is True
+    assert ctx.closed is True

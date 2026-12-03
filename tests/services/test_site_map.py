@@ -176,6 +176,9 @@ async def test_site_mapper_handles_bad_ports_and_ipv6_brackets(monkeypatch) -> N
 
     assert _canonicalize_url("https://example.com:bad/path") is None
     assert _canonicalize_url("https://example.com:99999/path") is None
+    assert _canonicalize_url("http://[invalid") is None
+    assert _canonicalize_url("http://[::1/foo") is None
+    assert SiteMapper._host_allowed("http://[invalid", "example.com", False) is False
     assert _canonicalize_url("http://[2001:db8::1]:8080/docs?utm_medium=test") == (
         "http://[2001:db8::1]:8080/docs"
     )
