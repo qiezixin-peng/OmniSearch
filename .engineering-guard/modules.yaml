@@ -111,7 +111,9 @@ modules:
     criticality: high
     public_api_paths:
       - src/omnisearch/apps/api/main.py
+      - src/omnisearch/apps/api/vnext_routes.py
       - src/omnisearch/apps/mcp/server.py
+      - src/omnisearch/apps/mcp/vnext_tools.py
     contracts:
       - omnisearch-rest-api
       - omnisearch-mcp-tools

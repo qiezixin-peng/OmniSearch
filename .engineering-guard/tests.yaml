@@ -195,6 +195,7 @@ suites:
         - tests/test_api.py
         - tests/test_mcp.py
         - tests/test_startup.py
+        - tests/test_init_clients.py
       cwd: .
       timeout: 5m
       environment_allowlist:
