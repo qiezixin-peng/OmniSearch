@@ -129,3 +129,45 @@ def test_api_map_site_endpoint(tmp_path, monkeypatch) -> None:
         assert resp.status_code == 200
         assert resp.json()["urls"][0]["url"] == "https://example.com/docs"
     get_settings.cache_clear()
+
+
+def test_api_extract_structured_endpoint(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.acquisition import AcquiredDocument
+
+    monkeypatch.setenv(
+        "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'extract_api.db').as_posix()}"
+    )
+    from omnisearch.config import get_settings
+
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        stored = app.state.document_repository.store(
+            AcquiredDocument(
+                url="https://docs.python.org/3/whatsnew/3.12.html",
+                final_url="https://docs.python.org/3/whatsnew/3.12.html",
+                content_type="text/html",
+                acquisition_mode="http",
+                text="release: Python 3.12\npep_count: 14\n",
+            )
+        )
+        resp = client.post(
+            "/v1/extract-structured",
+            json={
+                "schema_definition": {
+                    "type": "object",
+                    "properties": {
+                        "release": {"type": "string"},
+                        "pep_count": {"type": "integer"},
+                    },
+                    "required": ["release", "pep_count"],
+                },
+                "document_ids": [str(stored.document_id)],
+                "use_model": False,
+                "strict_validation": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["data"] == {"release": "Python 3.12", "pep_count": 14}
+        assert body["citations"][0]["evidence_level"] == "E1"
+    get_settings.cache_clear()

@@ -1,5 +1,5 @@
 import json
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 from pydantic import Field
@@ -65,3 +65,52 @@ class OpenAICompatibleModelGateway:
         body = response.json()
         content = body["choices"][0]["message"]["content"]
         return ModelResearchAnalysis.model_validate_json(content)
+
+    async def extract_json(
+        self,
+        prompt: str,
+        schema: dict[str, Any],
+        passages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Extract schema-constrained JSON and passage citations from grounded text chunks."""
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        instruction = (
+            "Extract structured information strictly from the provided passages. "
+            "Return ONLY a JSON object with two keys: "
+            '"data" (an object matching the target JSON Schema; omit unknown fields) and '
+            '"evidence" (a list of objects with "field_path", "passage_index", and "excerpt" '
+            "quoting the exact substring from that passage)."
+        )
+        user_payload = json.dumps(
+            {
+                "prompt": prompt,
+                "target_schema": schema,
+                "passages": passages,
+            },
+            ensure_ascii=False,
+        )
+        payload = {
+            "model": self.model,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": user_payload},
+            ],
+        }
+        if self.client is None:
+            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+                response = await client.post(self.endpoint, headers=headers, json=payload)
+        else:
+            response = await self.client.post(self.endpoint, headers=headers, json=payload)
+        response.raise_for_status()
+        body = response.json()
+        content = str(body["choices"][0]["message"]["content"]).strip()
+        if content.startswith("```"):
+            lines = content.splitlines()
+            if len(lines) >= 3:
+                content = "\n".join(lines[1:-1]).strip()
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            raise ValueError("model extract_json response must be a JSON object")
+        return parsed

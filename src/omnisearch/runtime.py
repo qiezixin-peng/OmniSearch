@@ -57,6 +57,7 @@ from omnisearch.services.crawl import SiteCrawler
 from omnisearch.services.research import ResearchExecutionService
 from omnisearch.services.search import MultiSourceSearchService
 from omnisearch.services.site_map import SiteMapper
+from omnisearch.services.structured_extract import StructuredExtractionService
 from omnisearch.storage.database import Database
 from omnisearch.storage.documents import DocumentRepository
 from omnisearch.storage.maintenance import RuntimeMaintenanceService
@@ -77,6 +78,7 @@ class OmniRuntime:
     acquisition: DocumentAcquisitionService
     crawler: SiteCrawler
     site_mapper: SiteMapper
+    structured_extractor: StructuredExtractionService
     research: ResearchExecutionService
     jobs: JobQueue
     provider_telemetry: ProviderTelemetryRepository
@@ -334,6 +336,11 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
             settings.model_name,
             api_key=(settings.model_api_key.get_secret_value() if settings.model_api_key else None),
         )
+    structured_extractor = StructuredExtractionService(
+        acquisition,
+        documents,
+        model_gateway=model_gateway,
+    )
     research = ResearchExecutionService(
         coordinator,
         repository,
@@ -362,6 +369,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         acquisition=acquisition,
         crawler=crawler,
         site_mapper=site_mapper,
+        structured_extractor=structured_extractor,
         research=research,
         jobs=jobs,
         provider_telemetry=provider_telemetry,

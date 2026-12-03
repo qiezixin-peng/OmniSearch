@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from omnisearch import __version__
+from omnisearch.apps.api.vnext_routes import router as vnext_router
 from omnisearch.config import get_settings
 from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
 from omnisearch.core.research.coordinator import ResearchCoordinator
@@ -36,7 +37,6 @@ from omnisearch.services.search import (
     QuickSearchResponse,
     SourceHealth,
 )
-from omnisearch.services.site_map import SiteMapper, SiteMapReport, SiteMapRequest
 from omnisearch.storage.documents import DocumentRepository, StoredDocument
 from omnisearch.storage.repository import ResearchNotFound
 from omnisearch.storage.telemetry import ProviderTelemetryRepository
@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.acquisition_service = runtime.acquisition
     app.state.crawler = runtime.crawler
     app.state.site_mapper = runtime.site_mapper
+    app.state.structured_extractor = runtime.structured_extractor
     app.state.document_repository = runtime.documents
     app.state.research_execution_service = runtime.research
     yield
@@ -71,6 +72,7 @@ except ImportError:
     FastAPIInstrumentor = None
 if FastAPIInstrumentor is not None:
     FastAPIInstrumentor.instrument_app(app)
+app.include_router(vnext_router)
 
 
 @app.middleware("http")
@@ -133,13 +135,6 @@ def crawler_service(request: Request) -> SiteCrawler:
 
 
 CrawlerDep = Annotated[SiteCrawler, Depends(crawler_service)]
-
-
-def site_mapper_service(request: Request) -> SiteMapper:
-    return request.app.state.site_mapper
-
-
-SiteMapperDep = Annotated[SiteMapper, Depends(site_mapper_service)]
 
 
 def document_repository(request: Request) -> DocumentRepository:
@@ -244,11 +239,6 @@ async def fetch_page(
 @app.post("/v1/crawl-site", response_model=CrawlReport)
 async def crawl_site(command: CrawlRequest, crawler: CrawlerDep) -> CrawlReport:
     return await crawler.crawl(command)
-
-
-@app.post("/v1/map-site", response_model=SiteMapReport)
-async def map_site(command: SiteMapRequest, mapper: SiteMapperDep) -> SiteMapReport:
-    return await mapper.map(command)
 
 
 @app.post("/v1/search-documents")

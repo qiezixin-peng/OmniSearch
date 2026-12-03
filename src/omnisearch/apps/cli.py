@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from omnisearch.domain.models import ResearchBudget, ResearchCreate
 from omnisearch.quality import load_suite, run_benchmark, save_report
@@ -11,6 +12,7 @@ from omnisearch.services.acquisition import AcquisitionRequest
 from omnisearch.services.research import run_with_runtime_budget
 from omnisearch.services.search import QuickSearchCommand
 from omnisearch.services.site_map import SiteMapRequest
+from omnisearch.services.structured_extract import StructuredExtractRequest
 
 
 def _print(value: Any) -> None:
@@ -69,6 +71,20 @@ async def execute(args: argparse.Namespace) -> None:
                 )
             )
             _print(report.model_dump(mode="json"))
+        elif args.command == "extract":
+            schema = json.loads(args.schema_file.read_text(encoding="utf-8"))
+            result = await runtime.structured_extractor.extract(
+                StructuredExtractRequest(
+                    schema_definition=schema,
+                    prompt=args.prompt,
+                    urls=args.url or [],
+                    document_ids=[UUID(item) for item in (args.document_id or [])],
+                    research_id=UUID(args.research_id) if args.research_id else None,
+                    use_model=not args.no_model,
+                    strict_validation=args.strict,
+                )
+            )
+            _print(result.model_dump(mode="json"))
         elif args.command == "sources":
             _print([source.model_dump(mode="json") for source in runtime.sources.list()])
         elif args.command == "benchmark":
@@ -76,6 +92,20 @@ async def execute(args: argparse.Namespace) -> None:
             if args.output:
                 save_report(report, args.output)
             _print(report.model_dump(mode="json"))
+        elif args.command == "extract":
+            schema = json.loads(args.schema_file.read_text(encoding="utf-8"))
+            result = await runtime.structured_extractor.extract(
+                StructuredExtractRequest(
+                    schema_definition=schema,
+                    prompt=args.prompt,
+                    urls=args.url or [],
+                    document_ids=[UUID(item) for item in (args.document_id or [])],
+                    research_id=UUID(args.research_id) if args.research_id else None,
+                    use_model=not args.no_model,
+                    strict_validation=args.strict,
+                )
+            )
+            _print(result.model_dump(mode="json"))
     finally:
         runtime.close()
 
@@ -103,6 +133,14 @@ def parser() -> argparse.ArgumentParser:
     site_map.add_argument("--search")
     site_map.add_argument("--max-urls", type=int, default=200)
     site_map.add_argument("--include-subdomains", action="store_true")
+    extract = commands.add_parser("extract")
+    extract.add_argument("schema_file", type=Path)
+    extract.add_argument("--url", action="append")
+    extract.add_argument("--document-id", action="append")
+    extract.add_argument("--research-id")
+    extract.add_argument("--prompt", default="")
+    extract.add_argument("--no-model", action="store_true")
+    extract.add_argument("--strict", action="store_true")
     commands.add_parser("sources")
     benchmark = commands.add_parser("benchmark")
     benchmark.add_argument("suite", type=Path)

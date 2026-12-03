@@ -26,6 +26,7 @@ from omnisearch.apps.mcp.planning_helpers import (
     schedule_worker_task,
     start_research_task,
 )
+from omnisearch.apps.mcp.vnext_tools import register_vnext_tools
 from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
 from omnisearch.domain.enums import Channel, ResearchStatus
 from omnisearch.domain.models import SearchResult
@@ -329,37 +330,6 @@ async def crawl_site(
     return report.model_dump(mode="json")
 
 
-@mcp.tool(
-    description=(
-        "Discover and optionally rank public URLs on a website using robots.txt, XML sitemaps, "
-        "and landing-page links before selective fetching."
-    )
-)
-async def map_site(
-    seed_url: str,
-    search: str | None = None,
-    max_urls: int = 200,
-    include_subdomains: bool = False,
-    use_sitemap: bool = True,
-    use_page_links: bool = True,
-    respect_robots_txt: bool = True,
-) -> dict[str, Any]:
-    from omnisearch.services.site_map import SiteMapRequest
-
-    report = await runtime().site_mapper.map(
-        SiteMapRequest(
-            seed_url=seed_url,
-            search=search,
-            max_urls=max_urls,
-            include_subdomains=include_subdomains,
-            use_sitemap=use_sitemap,
-            use_page_links=use_page_links,
-            respect_robots_txt=respect_robots_txt,
-        )
-    )
-    return report.model_dump(mode="json")
-
-
 @mcp.tool(description="Read the latest persisted version and chunks of a document.")
 def get_document(document_id: str) -> dict[str, Any]:
     return runtime().documents.get(UUID(document_id))
@@ -406,6 +376,9 @@ def get_provider_diagnostics(hours: int = 24, limit: int = 100) -> dict[str, Any
         **engine.provider_telemetry.report(hours=hours, limit=limit),
         "runtime": engine.runtime_diagnostics(),
     }
+
+
+register_vnext_tools(mcp, runtime)
 
 
 def run() -> None:

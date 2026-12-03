@@ -36,6 +36,7 @@ async def test_mcp_exposes_agent_first_tools(tmp_path, monkeypatch) -> None:
             "fetch_batch",
             "crawl_site",
             "map_site",
+            "extract_structured",
             "get_document",
             "search_documents",
             "list_sources",
@@ -332,6 +333,52 @@ async def test_mcp_map_site_calls_runtime_mapper(tmp_path, monkeypatch) -> None:
                 {"seed_url": "https://example.com", "search": "guide"},
             )
             assert result.structured_content["urls"][0]["url"] == "https://example.com/guide"
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_extract_structured_persisted_document(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.acquisition import AcquiredDocument
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_extract.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+    stored = engine.documents.store(
+        AcquiredDocument(
+            url="https://github.com/example/repo",
+            final_url="https://github.com/example/repo",
+            content_type="text/markdown",
+            acquisition_mode="http",
+            text="language: Python\nstars: 4200\n",
+        )
+    )
+    try:
+        async with Client(server.mcp) as client:
+            result = await client.call_tool(
+                "extract_structured",
+                {
+                    "schema_definition": {
+                        "type": "object",
+                        "properties": {
+                            "language": {"type": "string"},
+                            "stars": {"type": "integer"},
+                        },
+                    },
+                    "document_ids": [str(stored.document_id)],
+                    "use_model": False,
+                },
+            )
+            payload = result.structured_content
+            assert payload["data"] == {"language": "Python", "stars": 4200}
+            assert payload["citations"][0]["evidence_level"] == "E1"
     finally:
         server._runtime = None
         engine.close()
