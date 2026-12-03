@@ -37,6 +37,8 @@ async def test_mcp_exposes_agent_first_tools(tmp_path, monkeypatch) -> None:
             "crawl_site",
             "map_site",
             "extract_structured",
+            "interact_page",
+            "close_interact_session",
             "get_document",
             "search_documents",
             "list_sources",
@@ -379,6 +381,63 @@ async def test_mcp_extract_structured_persisted_document(tmp_path, monkeypatch) 
             payload = result.structured_content
             assert payload["data"] == {"language": "Python", "stars": 4200}
             assert payload["citations"][0]["evidence_level"] == "E1"
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_interact_page_and_close_session(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.acquisition import AcquiredDocument
+    from omnisearch.services.interact import PageInteractResult
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_interact.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+
+    async def fake_interact(command):
+        return PageInteractResult(
+            session_id="mcp-sess-1",
+            backend="ego",
+            final_url=command.url or "https://example.com",
+            title="Done",
+            actions_executed=1,
+            action_outputs=[{"index": 0, "type": "scroll", "status": "ok"}],
+            document=AcquiredDocument(
+                url=command.url or "https://example.com",
+                final_url=command.url or "https://example.com",
+                content_type="text/html",
+                acquisition_mode="interact_ego",
+                text="Scrolled page content.",
+            ),
+        )
+
+    async def fake_close(session_id: str) -> bool:
+        return session_id == "mcp-sess-1"
+
+    monkeypatch.setattr(engine.interactor, "interact", fake_interact)
+    monkeypatch.setattr(engine.interactor, "close", fake_close)
+    try:
+        async with Client(server.mcp) as client:
+            res = await client.call_tool(
+                "interact_page",
+                {
+                    "url": "https://example.com",
+                    "actions": [{"type": "scroll", "delta_y": 500}],
+                },
+            )
+            assert res.structured_content["session_id"] == "mcp-sess-1"
+            closed = await client.call_tool(
+                "close_interact_session",
+                {"session_id": "mcp-sess-1"},
+            )
+            assert closed.structured_content == {"session_id": "mcp-sess-1", "closed": True}
     finally:
         server._runtime = None
         engine.close()

@@ -171,3 +171,52 @@ def test_api_extract_structured_endpoint(tmp_path, monkeypatch) -> None:
         assert body["data"] == {"release": "Python 3.12", "pep_count": 14}
         assert body["citations"][0]["evidence_level"] == "E1"
     get_settings.cache_clear()
+
+
+def test_api_interact_page_and_close_session(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.acquisition import AcquiredDocument
+    from omnisearch.services.interact import PageInteractResult
+
+    monkeypatch.setenv(
+        "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'interact_api.db').as_posix()}"
+    )
+    from omnisearch.config import get_settings
+
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        async def fake_interact(command):
+            return PageInteractResult(
+                session_id="sess-1",
+                backend="patchright",
+                final_url=command.url or "https://example.com",
+                title="Interactive",
+                actions_executed=1,
+                action_outputs=[{"index": 0, "type": "click", "status": "ok"}],
+                document=AcquiredDocument(
+                    url=command.url or "https://example.com",
+                    final_url=command.url or "https://example.com",
+                    content_type="text/html",
+                    acquisition_mode="interact_patchright",
+                    text="Updated page content after click.",
+                ),
+            )
+
+        async def fake_close(session_id: str) -> bool:
+            return session_id == "sess-1"
+
+        monkeypatch.setattr(app.state.interactor, "interact", fake_interact)
+        monkeypatch.setattr(app.state.interactor, "close", fake_close)
+        resp = client.post(
+            "/v1/interact-page",
+            json={
+                "url": "https://example.com",
+                "actions": [{"type": "click", "selector": "#more"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["session_id"] == "sess-1"
+
+        closed = client.delete("/v1/interact-page/sess-1")
+        assert closed.status_code == 200
+        assert closed.json() == {"session_id": "sess-1", "closed": True}
+    get_settings.cache_clear()

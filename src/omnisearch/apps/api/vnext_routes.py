@@ -2,6 +2,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from omnisearch.services.interact import (
+    PageInteractionService,
+    PageInteractRequest,
+    PageInteractResult,
+)
 from omnisearch.services.site_map import SiteMapper, SiteMapReport, SiteMapRequest
 from omnisearch.services.structured_extract import (
     StructuredExtractionService,
@@ -28,6 +33,13 @@ StructuredExtractorDep = Annotated[
 ]
 
 
+def interactor_service(request: Request) -> PageInteractionService:
+    return request.app.state.interactor
+
+
+InteractorDep = Annotated[PageInteractionService, Depends(interactor_service)]
+
+
 @router.post("/v1/map-site", response_model=SiteMapReport)
 async def map_site(command: SiteMapRequest, mapper: SiteMapperDep) -> SiteMapReport:
     return await mapper.map(command)
@@ -44,3 +56,27 @@ async def extract_structured(
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/v1/interact-page", response_model=PageInteractResult)
+async def interact_page(
+    command: PageInteractRequest,
+    interactor: InteractorDep,
+) -> PageInteractResult:
+    try:
+        return await interactor.interact(command)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.delete("/v1/interact-page/{session_id}")
+async def close_interact_session(
+    session_id: str,
+    interactor: InteractorDep,
+) -> dict[str, object]:
+    closed = await interactor.close(session_id)
+    if not closed:
+        raise HTTPException(status_code=404, detail="interact session not found")
+    return {"session_id": session_id, "closed": True}

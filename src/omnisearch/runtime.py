@@ -55,6 +55,7 @@ from omnisearch.providers.registry import SourceRegistry
 from omnisearch.security.url_validation import doh_cache_stats
 from omnisearch.services.acquisition import DocumentAcquisitionService
 from omnisearch.services.crawl import SiteCrawler
+from omnisearch.services.interact import PageInteractionService
 from omnisearch.services.research import ResearchExecutionService
 from omnisearch.services.search import MultiSourceSearchService
 from omnisearch.services.site_map import SiteMapper
@@ -80,6 +81,7 @@ class OmniRuntime:
     crawler: SiteCrawler
     site_mapper: SiteMapper
     structured_extractor: StructuredExtractionService
+    interactor: PageInteractionService
     research: ResearchExecutionService
     jobs: JobQueue
     provider_telemetry: ProviderTelemetryRepository
@@ -221,6 +223,13 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     )
     crawler = SiteCrawler(acquisition, documents)
     site_mapper = SiteMapper(safe_http, firecrawl_fetcher=firecrawl)
+    interactor = PageInteractionService(
+        ego,
+        documents,
+        settings.chrome_user_data_dir,
+        headless=settings.browser_headless,
+        patchright_channel=settings.patchright_channel,
+    )
     github_token = settings.github_token.get_secret_value() if settings.github_token else None
     brave_key = (
         settings.brave_search_api_key.get_secret_value() if settings.brave_search_api_key else None
@@ -387,6 +396,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         crawler=crawler,
         site_mapper=site_mapper,
         structured_extractor=structured_extractor,
+        interactor=interactor,
         research=research,
         jobs=jobs,
         provider_telemetry=provider_telemetry,
@@ -396,5 +406,5 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         _scrapling=scrapling,
         _firecrawl=firecrawl,
         _chrome_user_data_dir=settings.chrome_user_data_dir,
-        _closers=(patchright, scrapling),
+        _closers=(patchright, scrapling, interactor),
     )

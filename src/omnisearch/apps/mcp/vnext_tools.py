@@ -74,3 +74,43 @@ def register_vnext_tools(mcp: MCPServer, get_runtime: Callable[[], OmniRuntime])
             )
         )
         return result.model_dump(mode="json")
+
+    @mcp.tool(
+        description=(
+            "Run controlled declarative actions (click, fill, press, scroll, wait_selector, "
+            "evaluate_text) in an isolated page session and extract the updated content."
+        )
+    )
+    async def interact_page(
+        url: str | None = None,
+        session_id: str | None = None,
+        backend: str = "auto",
+        actions: list[dict[str, Any]] | None = None,
+        keep_session: bool = True,
+        close_session: bool = False,
+        handoff_to_user: bool = False,
+        store_document: bool = True,
+        timeout_ms: int = 30_000,
+    ) -> dict[str, Any]:
+        from omnisearch.services.interact import PageAction, PageInteractRequest
+
+        parsed_actions = [PageAction.model_validate(item) for item in (actions or [])]
+        result = await get_runtime().interactor.interact(
+            PageInteractRequest(
+                url=url,
+                session_id=session_id,
+                backend=backend,
+                actions=parsed_actions,
+                keep_session=keep_session,
+                close_session=close_session,
+                handoff_to_user=handoff_to_user,
+                store_document=store_document,
+                timeout_ms=timeout_ms,
+            )
+        )
+        return result.model_dump(mode="json")
+
+    @mcp.tool(description="Close and release an active page interaction session.")
+    async def close_interact_session(session_id: str) -> dict[str, Any]:
+        closed = await get_runtime().interactor.close(session_id)
+        return {"session_id": session_id, "closed": closed}

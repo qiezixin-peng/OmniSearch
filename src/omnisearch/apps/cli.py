@@ -5,14 +5,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from omnisearch.domain.models import ResearchBudget, ResearchCreate
-from omnisearch.quality import load_suite, run_benchmark, save_report
-from omnisearch.runtime import build_runtime
-from omnisearch.services.acquisition import AcquisitionRequest
-from omnisearch.services.research import run_with_runtime_budget
-from omnisearch.services.search import QuickSearchCommand
-from omnisearch.services.site_map import SiteMapRequest
-from omnisearch.services.structured_extract import StructuredExtractRequest
+from omnisearch.apps.init_clients import SUPPORTED_CLIENTS, init_mcp_clients
+
+build_runtime: Any = None
 
 
 def _print(value: Any) -> None:
@@ -20,7 +15,30 @@ def _print(value: Any) -> None:
 
 
 async def execute(args: argparse.Namespace) -> None:
-    runtime = build_runtime()
+    if args.command == "init":
+        results = init_mcp_clients(
+            clients=args.client,
+            transport=args.transport,
+            server_name=args.server_name,
+            http_url=args.url,
+            mcp_command=args.command_path,
+            dry_run=args.dry_run,
+        )
+        _print({"clients": results})
+        return
+    from omnisearch.domain.models import ResearchBudget, ResearchCreate
+    from omnisearch.quality import load_suite, run_benchmark, save_report
+    from omnisearch.services.acquisition import AcquisitionRequest
+    from omnisearch.services.research import run_with_runtime_budget
+    from omnisearch.services.search import QuickSearchCommand
+    from omnisearch.services.site_map import SiteMapRequest
+    from omnisearch.services.structured_extract import StructuredExtractRequest
+
+    runtime_builder = build_runtime
+    if runtime_builder is None:
+        from omnisearch.runtime import build_runtime as runtime_builder
+
+    runtime = runtime_builder()
     try:
         if args.command == "search":
             response = await runtime.search.search(
@@ -141,6 +159,13 @@ def parser() -> argparse.ArgumentParser:
     extract.add_argument("--prompt", default="")
     extract.add_argument("--no-model", action="store_true")
     extract.add_argument("--strict", action="store_true")
+    init_cmd = commands.add_parser("init")
+    init_cmd.add_argument("--client", action="append", choices=list(SUPPORTED_CLIENTS))
+    init_cmd.add_argument("--transport", choices=["stdio", "http"], default="stdio")
+    init_cmd.add_argument("--url", default="http://127.0.0.1:8010/mcp")
+    init_cmd.add_argument("--server-name", default="omnisearch")
+    init_cmd.add_argument("--command-path")
+    init_cmd.add_argument("--dry-run", action="store_true")
     commands.add_parser("sources")
     benchmark = commands.add_parser("benchmark")
     benchmark.add_argument("suite", type=Path)

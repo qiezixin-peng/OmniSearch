@@ -144,6 +144,133 @@ try {{
                 return json.loads(line[len(self._result_marker) :])
         raise EgoBrowserUnavailable("ego-browser returned no OmniSearch result payload")
 
+    async def interact(
+        self,
+        *,
+        url: str | None,
+        actions: list[dict[str, Any]],
+        ego_task_space_id: int | None = None,
+        task_name: str = "OmniSearch interact",
+        timeout_ms: int = 30_000,
+        keep_session: bool = True,
+        close_session: bool = False,
+    ) -> dict[str, Any]:
+        """Execute declarative actions in an Ego TaskSpace and return page state."""
+        self.script_root.mkdir(parents=True, exist_ok=True)
+        script_path = self.script_root / f"interact-{uuid4().hex}.mjs"
+        script_path.write_text(
+            self._render_interact_script(
+                url=url,
+                actions=actions,
+                ego_task_space_id=ego_task_space_id,
+                task_name=task_name,
+                timeout_ms=timeout_ms,
+                keep_session=keep_session,
+                close_session=close_session,
+            ),
+            encoding="utf-8",
+        )
+        try:
+            entry = f"await import({json.dumps(script_path.as_uri())})"
+            code, stdout, stderr = await self._runner(
+                [self.executable, "nodejs", "-e", entry]
+            )
+        finally:
+            script_path.unlink(missing_ok=True)
+        if code != 0:
+            raise EgoBrowserUnavailable(stderr.strip() or "ego-browser interact failed")
+        return self._parse_result(f"{stdout}\n{stderr}")
+
+    def _render_interact_script(
+        self,
+        *,
+        url: str | None,
+        actions: list[dict[str, Any]],
+        ego_task_space_id: int | None,
+        task_name: str,
+        timeout_ms: int,
+        keep_session: bool,
+        close_session: bool,
+    ) -> str:
+        space_id = json.dumps(ego_task_space_id)
+        encoded_name = json.dumps(task_name, ensure_ascii=False)
+        encoded_url = json.dumps(url)
+        encoded_actions = json.dumps(actions, ensure_ascii=False)
+        marker = json.dumps(self._result_marker)
+        finish_line = (
+            "await task.finish({ keep: [] });" if (close_session or not keep_session) else ""
+        )
+        return f"""const SPACE_ID = {space_id};
+const entry = SPACE_ID === null
+  ? undefined
+  : (await listTaskSpaces()).find((item) => item.id === SPACE_ID);
+const task = !entry
+  ? await taskSpace({encoded_name})
+  : entry.ownership === "user"
+    ? await claimTaskSpace(SPACE_ID)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(SPACE_ID)
+      : await taskSpace(SPACE_ID);
+const pages = await task.pages();
+const page = pages[0] ?? await task.adopt((await task.tabs())[0].page);
+const ACTIONS = {encoded_actions};
+const TARGET_URL = {encoded_url};
+const actionOutputs = [];
+try {{
+  if (TARGET_URL !== null) {{
+    await page.goto(TARGET_URL, {{ timeout: {timeout_ms} }});
+    await page.waitForLoadState("domcontentloaded");
+  }}
+  for (let i = 0; i < ACTIONS.length; i++) {{
+    const action = ACTIONS[i];
+    const actionTimeout = action.timeout_ms ?? 10000;
+    if (action.type === "click") {{
+      await page.click(action.selector, {{ timeout: actionTimeout }});
+      actionOutputs.push({{ index: i, type: "click", status: "ok" }});
+    }} else if (action.type === "fill") {{
+      await page.fill(action.selector, action.value ?? "", {{ timeout: actionTimeout }});
+      actionOutputs.push({{ index: i, type: "fill", status: "ok" }});
+    }} else if (action.type === "press") {{
+      if (action.selector) {{
+        await page.press(action.selector, action.value ?? "Enter", {{ timeout: actionTimeout }});
+      }} else {{
+        await page.keyboard.press(action.value ?? "Enter");
+      }}
+      actionOutputs.push({{ index: i, type: "press", status: "ok" }});
+    }} else if (action.type === "wait_selector") {{
+      await page.waitForSelector(action.selector, {{ timeout: actionTimeout }});
+      actionOutputs.push({{ index: i, type: "wait_selector", status: "ok" }});
+    }} else if (action.type === "wait_ms") {{
+      await page.waitForTimeout(actionTimeout);
+      actionOutputs.push({{ index: i, type: "wait_ms", status: "ok" }});
+    }} else if (action.type === "scroll") {{
+      await page.evaluate((dy) => window.scrollBy(0, dy), action.delta_y ?? 600);
+      actionOutputs.push({{ index: i, type: "scroll", status: "ok" }});
+    }} else if (action.type === "evaluate_text") {{
+      const extracted = await page.evaluate(
+        (sel) => document.querySelector(sel)?.innerText ?? "",
+        action.selector
+      );
+      actionOutputs.push({{ index: i, type: "evaluate_text", status: "ok", text: extracted }});
+    }}
+  }}
+  const content = await page.evaluate(() => ({{
+    finalUrl: location.href,
+    title: document.title,
+    contentType: document.contentType,
+    html: document.documentElement?.outerHTML ?? "",
+    text: (document.querySelector("main, article") ?? document.body)?.innerText ?? "",
+  }}));
+  console.log({marker} + JSON.stringify({{
+    ...content,
+    taskSpaceId: task.spaceId,
+    actionOutputs,
+  }}));
+}} finally {{
+  {finish_line}
+}}
+"""
+
     @staticmethod
     async def _run_process(args: Sequence[str]) -> tuple[int, str, str]:
         try:

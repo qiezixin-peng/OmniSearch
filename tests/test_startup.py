@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 
@@ -30,3 +31,25 @@ def test_quality_package_keeps_benchmark_runner_lazy() -> None:
         text=True,
     )
     assert completed.stdout.strip() == "False"
+
+
+def test_cli_init_stays_lazy_without_loading_runtime(tmp_path) -> None:
+    cursor_dir = tmp_path / ".cursor"
+    cursor_dir.mkdir(parents=True)
+    script = (
+        "import json, pathlib, sys; "
+        f"pathlib.Path.home = classmethod(lambda cls: pathlib.Path({str(tmp_path)!r})); "
+        "from omnisearch.apps.cli import execute, parser; import asyncio; "
+        "asyncio.run(execute(parser().parse_args(['init', '--client', 'cursor', '--dry-run']))); "
+        "print('RUNTIME:' + str('omnisearch.runtime' in sys.modules))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lines = completed.stdout.strip().splitlines()
+    assert lines[-1] == "RUNTIME:False"
+    payload = json.loads("\n".join(lines[:-1]))
+    assert payload["clients"][0]["status"] == "would_create"

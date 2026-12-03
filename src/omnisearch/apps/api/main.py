@@ -54,6 +54,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.crawler = runtime.crawler
     app.state.site_mapper = runtime.site_mapper
     app.state.structured_extractor = runtime.structured_extractor
+    app.state.interactor = runtime.interactor
     app.state.document_repository = runtime.documents
     app.state.research_execution_service = runtime.research
     yield
