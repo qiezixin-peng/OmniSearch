@@ -17,8 +17,8 @@ Supported clients: `claude_code`, `claude_desktop`, `cursor`, `windsurf`, `gemin
 
 ## Lightweight Profile vs. Full Mode
 
-- **Default (`Lite`)**: `scripts/windows-native.ps1` defaults to `-Mode Lite`, running a single `omnisearch-mcp --profile lite` daemon with the **10 core tools** (`search`, `map_site`, `fetch_page`, `extract_structured`, `interact_page`, `search_documents`, `research_start`, `research_status`, `research_get_result`, `get_provider_diagnostics`) — cutting MCP schema overhead by >50% and eliminating idle REST/worker/RSSHub processes.
-- **Full Mode**: Pass `--profile full` to `omnisearch-mcp` (or `-Mode Full` to `windows-native.ps1`) to expose all **24 tools** alongside the REST API, standalone worker, and RSSHub services.
+- **Default (`Lite`)**: `scripts/windows-native.ps1` defaults to `-Mode Lite`, running a single `omnisearch-mcp --profile lite` daemon with **11 tools** (10 core tools + `call_advanced_tool`), allowing Agents to discover (`tool_name="list"`) and invoke all 14 additional tools in-process with zero restarts or user action while cutting MCP schema overhead by >45%.
+- **Full Mode (Agent On-Demand)**: Agents may pass `--profile full` or temporarily run `windows-native.ps1 Start -Mode Full` when an external REST API (`8000`) or local RSSHub (`1200`) service is explicitly required, then return to `Lite` after the task completes.
 
 ## Tool Hierarchy & Recommended Workflow
 

@@ -466,7 +466,9 @@ async def test_mcp_serve_calls_runtime_aclose_on_shutdown(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_build_mcp_server_lite_profile_exposes_core_ten_and_keeps_full_intact() -> None:
+async def test_build_mcp_server_lite_profile_exposes_core_plus_gateway_and_keeps_full_intact() -> (
+    None
+):
     import json
 
     full_server = server.build_mcp_server("full")
@@ -477,10 +479,60 @@ async def test_build_mcp_server_lite_profile_exposes_core_ten_and_keeps_full_int
         full_tools = (await full_client.list_tools()).tools
     async with Client(lite_server) as lite_client:
         lite_tools = (await lite_client.list_tools()).tools
+        listed_adv = await lite_client.call_tool("call_advanced_tool", {"tool_name": "list"})
+        crawl_only = await lite_client.call_tool(
+            "call_advanced_tool",
+            {"tool_name": "list", "arguments": {"tool": "crawl_site"}},
+        )
+        merged = await lite_client.call_tool(
+            "call_advanced_tool",
+            {
+                "tool_name": "merge_search_results",
+                "arguments": {
+                    "results": [
+                        {
+                            "discovery_path": "omnisearch",
+                            "source_id": "arxiv",
+                            "title": "Shared preprint",
+                            "url": "https://arxiv.org/abs/2501.00001",
+                            "external_identifiers": {"arxiv": "2501.00001"},
+                        },
+                        {
+                            "discovery_path": "agent_builtin",
+                            "source_id": "builtin",
+                            "title": "Shared preprint",
+                            "url": "https://arxiv.org/abs/2501.00001?ref=web",
+                        },
+                    ]
+                },
+            },
+        )
+        bad_name = await lite_client.call_tool(
+            "call_advanced_tool", {"tool_name": "does_not_exist"}
+        )
+        recursive_name = await lite_client.call_tool(
+            "call_advanced_tool", {"tool_name": "call_advanced_tool"}
+        )
 
     assert len(full_tools) == 24
-    assert {tool.name for tool in lite_tools} == set(server.LITE_MCP_TOOLS)
-    assert len(lite_tools) == 10
+    expected_lite = set(server.LITE_MCP_TOOLS) | {"call_advanced_tool"}
+    assert {tool.name for tool in lite_tools} == expected_lite
+    assert len(lite_tools) == 11
+
+    adv_payload = listed_adv.structured_content
+    assert adv_payload["count"] == 14
+    expected_adv = {tool.name for tool in full_tools} - set(server.LITE_MCP_TOOLS)
+    assert {item["name"] for item in adv_payload["advanced_tools"]} == expected_adv
+
+    crawl_payload = crawl_only.structured_content
+    assert crawl_payload["count"] == 1
+    assert crawl_payload["advanced_tools"][0]["name"] == "crawl_site"
+    assert "seed_url" in crawl_payload["advanced_tools"][0]["input_schema"]["properties"]
+
+    assert merged.structured_content["tool_name"] == "merge_search_results"
+    assert merged.structured_content["result"]["unique_count"] == 1
+    assert bad_name.is_error is True
+    assert recursive_name.is_error is True
 
     full_bytes = len(
         json.dumps(
@@ -494,7 +546,7 @@ async def test_build_mcp_server_lite_profile_exposes_core_ten_and_keeps_full_int
             separators=(",", ":"),
         )
     )
-    assert lite_bytes < full_bytes * 0.55
+    assert lite_bytes < full_bytes * 0.56
 
     with pytest.raises(ValueError, match="unsupported MCP profile"):
         server.build_mcp_server("invalid")
@@ -533,7 +585,7 @@ async def test_mcp_serve_lite_profile_runs_profiled_server_and_closes_runtime(
         argparse.Namespace(transport="stdio", host="127.0.0.1", port=8010, profile="lite")
     )
     assert seen["profile"] == "lite"
-    assert seen["tools"] == set(server.LITE_MCP_TOOLS)
+    assert seen["tools"] == set(server.LITE_MCP_TOOLS) | {"call_advanced_tool"}
     assert seen["ran"] is True
     assert closed == 1
     assert server._runtime is None

@@ -2,6 +2,13 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.3.2 — 2026-12-03
+
+### Added
+
+- **`lite` 模式新增进程内全能力按需网关 `call_advanced_tool`**：
+  - 在 `omnisearch-mcp --profile lite` 下默认暴露 **11 个工具**（10 个核心高频工具 + `call_advanced_tool`），调用方 Agent 可直接通过 `call_advanced_tool(tool_name="list")` 自发现其余 14 个进阶工具（`crawl_site`、`merge_search_results`、`verify_claim`、`list_sources`、`get_document`、`search_batch`、`fetch_batch`、`close_interact_session` 等）并在单进程内直接执行，无需重启或由用户手动切换配置模式，同时保持工具 Schema 体积低于全量版的 56%。
+
 ## 0.3.1 — 2026-12-03
 
 ### Changed
