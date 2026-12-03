@@ -146,3 +146,25 @@ async def test_site_mapper_blocks_unsafe_seed_and_supports_subdomains(monkeypatc
         )
     )
     assert "https://api.example.com/v2" in [str(item.url) for item in report.urls]
+
+
+@pytest.mark.asyncio
+async def test_site_mapper_falls_back_to_firecrawl_when_local_empty(monkeypatch) -> None:
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.site_map.validate_public_url", allow)
+
+    class FakeFirecrawlMap:
+        is_configured = True
+
+        async def map_urls(self, url: str, **_kwargs) -> list[str]:
+            return [f"{url.rstrip('/')}/docs", f"{url.rstrip('/')}/pricing"]
+
+    report = await SiteMapper(
+        FakeHttpMapFetcher({}),
+        firecrawl_fetcher=FakeFirecrawlMap(),
+    ).map(SiteMapRequest(seed_url="https://example.com", search="pricing"))
+    sources = {str(item.url): item.source for item in report.urls}
+    assert sources["https://example.com/pricing"] == "firecrawl"
+    assert sources["https://example.com/docs"] == "firecrawl"

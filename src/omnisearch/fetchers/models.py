@@ -12,6 +12,7 @@ class FetchMode(StrEnum):
     CHROME_MANAGED = "chrome_managed"
     CHROME_CDP = "chrome_cdp"
     EGO_BROWSER = "ego_browser"
+    FIRECRAWL = "firecrawl"
 
 
 class FetchRequest(StrictModel):

@@ -32,6 +32,7 @@ class AcquisitionRequest(StrictModel):
     max_bytes: int = Field(default=30 * 1024 * 1024, ge=1024, le=200 * 1024 * 1024)
     min_content_chars: int = Field(default=100, ge=0, le=10000)
     use_browser_fallback: bool = True
+    use_firecrawl_fallback: bool = True
     solve_cloudflare: bool = True
     respect_robots_txt: bool = False
 
@@ -58,12 +59,14 @@ class DocumentAcquisitionService:
         ego_fetcher: ContentFetcher,
         chrome_profile_root: Path,
         browser_fallback_fetchers: tuple[ContentFetcher, ...] = (),
+        firecrawl_fetcher: ContentFetcher | None = None,
     ) -> None:
         self.http_fetcher = http_fetcher
         self.chrome_fetcher = chrome_fetcher
         self.browser_fetchers = (chrome_fetcher, *browser_fallback_fetchers)
         self.ego_fetcher = ego_fetcher
         self.chrome_profile_root = chrome_profile_root
+        self.firecrawl_fetcher = firecrawl_fetcher
         self._robots_cache: dict[str, RobotFileParser | None] = {}
 
     async def fetch(self, command: AcquisitionRequest) -> AcquiredDocument:
@@ -105,7 +108,13 @@ class DocumentAcquisitionService:
                         # Bound each backend independently so a slow HTTP
                         # response cannot consume the whole acquisition
                         # budget before browser fallbacks get a chance.
-                        timeout_ms=(12_000 if mode is FetchMode.HTTP else 15_000),
+                        timeout_ms=(
+                            12_000
+                            if mode is FetchMode.HTTP
+                            else 30_000
+                            if mode is FetchMode.FIRECRAWL
+                            else 15_000
+                        ),
                     )
                 )
                 await validate_public_url(str(fetched.final_url))
@@ -127,11 +136,26 @@ class DocumentAcquisitionService:
                 # worker startup until a document really needs to be extracted.
                 from omnisearch.extractors.html import extract_html, extract_links
 
-                text, metadata = (
-                    extract_html(fetched.raw_html or "", fetched.markdown)
-                    if fetched.raw_html
-                    else (fetched.markdown.strip(), {})
-                )
+                if fetched.mode is FetchMode.FIRECRAWL and fetched.markdown.strip():
+                    text = fetched.markdown.strip()
+                    metadata = {
+                        "title": fetched.metadata.get("title"),
+                        "extraction_strategy": "firecrawl_markdown",
+                    }
+                    links = list(fetched.metadata.get("links") or [])
+                    if not links and fetched.raw_html:
+                        links = extract_links(fetched.raw_html, str(fetched.final_url))
+                else:
+                    text, metadata = (
+                        extract_html(fetched.raw_html or "", fetched.markdown)
+                        if fetched.raw_html
+                        else (fetched.markdown.strip(), {})
+                    )
+                    links = (
+                        extract_links(fetched.raw_html, str(fetched.final_url))
+                        if fetched.raw_html
+                        else []
+                    )
                 if len(text) < command.min_content_chars:
                     raise AcquisitionError("extracted content is too short")
                 return AcquiredDocument(
@@ -143,9 +167,7 @@ class DocumentAcquisitionService:
                     metadata={
                         **fetched.metadata,
                         **metadata,
-                        "links": extract_links(fetched.raw_html, str(fetched.final_url))
-                        if fetched.raw_html
-                        else [],
+                        "links": links,
                         "attempts": attempts,
                     },
                 )
@@ -246,6 +268,12 @@ class DocumentAcquisitionService:
             for fetcher in self.browser_fetchers:
                 yield FetchMode.CHROME_MANAGED, fetcher
             yield FetchMode.EGO_BROWSER, self.ego_fetcher
+        if (
+            command.use_firecrawl_fallback
+            and self.firecrawl_fetcher is not None
+            and getattr(self.firecrawl_fetcher, "is_configured", True)
+        ):
+            yield FetchMode.FIRECRAWL, self.firecrawl_fetcher
 
     async def _fetch_pdf(self, command: AcquisitionRequest) -> AcquiredDocument:
         fetched = await self.http_fetcher.fetch(

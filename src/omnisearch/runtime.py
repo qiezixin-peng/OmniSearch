@@ -9,6 +9,7 @@ from omnisearch.core.research import ResearchCoordinator
 from omnisearch.fetchers import (
     CamoufoxFetcher,
     EgoBrowserFetcher,
+    FirecrawlFetcher,
     PatchrightFetcher,
     SafeHttpFetcher,
     ScraplingFetcher,
@@ -86,6 +87,7 @@ class OmniRuntime:
     _sticky_proxy: StickyProxyManager | None = field(default=None, repr=False)
     _patchright: PatchrightFetcher | None = field(default=None, repr=False)
     _scrapling: ScraplingFetcher | None = field(default=None, repr=False)
+    _firecrawl: FirecrawlFetcher | None = field(default=None, repr=False)
     _chrome_user_data_dir: Path | None = field(default=None, repr=False)
     _closers: tuple[Any, ...] = field(default=(), repr=False)
 
@@ -113,6 +115,10 @@ class OmniRuntime:
             },
             "sticky_proxy": self._sticky_proxy.diagnostics() if self._sticky_proxy else {},
             "doh_cache": doh_cache_stats(),
+            "firecrawl": {
+                "configured": self._firecrawl.is_configured if self._firecrawl else False,
+                "target": self._firecrawl.target_kind if self._firecrawl else None,
+            },
             "chrome_profiles": {
                 "root": str(self._chrome_user_data_dir) if self._chrome_user_data_dir else None,
                 "profile_dirs": profile_count,
@@ -195,15 +201,26 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     browser_fallback_tuple = tuple(browser_fallbacks)
     safe_http = SafeHttpFetcher()
     ego = EgoBrowserFetcher(settings.ego_script_dir)
+    firecrawl_key = (
+        settings.firecrawl_api_key.get_secret_value()
+        if settings.firecrawl_api_key
+        else None
+    )
+    firecrawl = FirecrawlFetcher(
+        base_url=settings.firecrawl_base_url,
+        api_key=firecrawl_key,
+        timeout_seconds=settings.firecrawl_timeout_seconds,
+    )
     acquisition = DocumentAcquisitionService(
         safe_http,
         patchright,
         ego,
         settings.chrome_user_data_dir / "acquisition",
         browser_fallback_fetchers=browser_fallback_tuple,
+        firecrawl_fetcher=firecrawl,
     )
     crawler = SiteCrawler(acquisition, documents)
-    site_mapper = SiteMapper(safe_http)
+    site_mapper = SiteMapper(safe_http, firecrawl_fetcher=firecrawl)
     github_token = settings.github_token.get_secret_value() if settings.github_token else None
     brave_key = (
         settings.brave_search_api_key.get_secret_value() if settings.brave_search_api_key else None
@@ -377,6 +394,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         _sticky_proxy=sticky_proxy,
         _patchright=patchright,
         _scrapling=scrapling,
+        _firecrawl=firecrawl,
         _chrome_user_data_dir=settings.chrome_user_data_dir,
         _closers=(patchright, scrapling),
     )

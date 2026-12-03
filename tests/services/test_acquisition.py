@@ -232,3 +232,60 @@ async def test_acquires_office_docx_document(tmp_path: Path, monkeypatch) -> Non
     doc = await service.fetch(AcquisitionRequest(url="https://example.com/report.docx"))
     assert doc.acquisition_mode == "office_docx_http"
     assert "Quarterly benchmark verification report." in doc.text
+
+
+@pytest.mark.asyncio
+async def test_tier5_firecrawl_fallback_runs_only_when_configured_and_local_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    async def allow_url(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", allow_url)
+
+    class ConfigurableFakeFetcher(FakeFetcher):
+        def __init__(self, *, configured: bool, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.is_configured = configured
+
+    unconfigured = ConfigurableFakeFetcher(
+        configured=False,
+        error=AssertionError("unconfigured firecrawl must not be called"),
+    )
+    failing_service = DocumentAcquisitionService(
+        FakeFetcher(error=RuntimeError("http blocked")),
+        FakeFetcher(error=RuntimeError("chrome blocked")),
+        FakeFetcher(error=RuntimeError("ego blocked")),
+        tmp_path,
+        firecrawl_fetcher=unconfigured,
+    )
+    with pytest.raises(Exception, match="all acquisition modes failed"):
+        await failing_service.fetch(AcquisitionRequest(url="https://example.com/hard"))
+
+    configured = ConfigurableFakeFetcher(
+        configured=True,
+        result=FetchedDocument(
+            url="https://example.com/hard",
+            final_url="https://example.com/hard",
+            mode=FetchMode.FIRECRAWL,
+            status_code=200,
+            content_type="text/markdown",
+            markdown=(
+                "# Clean Firecrawl Result\n\n"
+                + ("Detailed clean markdown extracted by Tier-5 fallback. " * 4)
+            ),
+            metadata={"title": "Clean Title", "links": ["https://example.com/next"]},
+        ),
+    )
+    recovered_service = DocumentAcquisitionService(
+        FakeFetcher(error=RuntimeError("http blocked")),
+        FakeFetcher(error=RuntimeError("chrome blocked")),
+        FakeFetcher(error=RuntimeError("ego blocked")),
+        tmp_path,
+        firecrawl_fetcher=configured,
+    )
+    doc = await recovered_service.fetch(AcquisitionRequest(url="https://example.com/hard"))
+    assert doc.acquisition_mode == "firecrawl"
+    assert "Clean Firecrawl Result" in doc.text
+    assert doc.metadata["links"] == ["https://example.com/next"]
+    assert len(doc.metadata["attempts"]) == 3
