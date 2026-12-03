@@ -14,6 +14,10 @@ build/
 .env
 *.db
 *.sqlite3
+*.db-shm
+*.db-wal
+*.sqlite3-shm
+*.sqlite3-wal
 artifacts/
 .runtime/
 .aeg/
