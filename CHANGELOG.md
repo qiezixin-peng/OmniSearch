@@ -2,6 +2,26 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.3.0 — 2026-12-03
+
+### Added & Changed
+
+- **Phase 1 — 采集与发现增强**：
+  1. 自适应多策略 HTML-to-Markdown 解析（区分常规文章与技术文档，自动保留代码语言围栏与正文结构）。
+  2. Office OOXML（`.docx` / `.xlsx` / `.pptx`）安全提取，具备流式解压预算（单成员/累计未压缩大小与成员数上限）及工作表/行列/幻灯片数量防护，避免恶意压缩包 OOM。
+  3. Wikipedia Action API 快速直达路径，直接提取百科摘要与结构化条目。
+  4. 新增 `map_site` 站点地图发现引擎：融合 `robots.txt`、嵌套 XML Sitemap 与首页链接抓取，按查询相关性排序返回候选 URL。
+- **Phase 2 — 证据溯源结构化提取**：
+  - 新增 `extract_structured` MCP 工具及 `/v1/map`、`/v1/extract` REST 接口，按用户提供的 JSON Schema 输出校验后的 `data`，并为每个填充字段附带 `document_id`、`chunk_ordinal`、`start_offset`、`end_offset` 与 E1–E5 证据评级引用（`citations`）。
+- **Phase 3 — 可选外部引擎适配**：
+  - 新增零 AGPL 纯 HTTP `FirecrawlAdapter`（Tier-5 可选补充通道，默认关闭、零额度开销，仅在显式启用与配置凭据后按需接入）。
+- **Phase 4 — 受控交互式页面与一键客户端接入**：
+  - 新增 `interact_page` / `close_interact_session` MCP 工具，支持 `click`、`fill`、`press`、`scroll`、`wait_selector`、`evaluate_text` 等受控多轮浏览器交互（Patchright / Ego TaskSpace 双后端，会话 LRU/上限驱逐与安全清理；遇到登录墙或人机验证时返回 `handoff_required=true` 移交用户）。
+  - 新增 `omnisearch init` 一键向导（支持 `claude_code`、`claude_desktop`、`cursor`、`windsurf`、`gemini_cli`、`codex`，写入前自动生成时间戳备份）及配套 `docs/agent-skill/SKILL.md`。
+- **安全加固与发布治理**：
+  - 引入隔离式 `staging/vnext` 工作流（`scripts/staging-native.ps1` 与 `docs/staging-and-release-workflow.md`），防止研发验证污染 Production 运行时；
+  - 强化全链路浏览器 SSRF 防护（`context.route` 拦截、重定向与文档导航跳转记录、IPv6 ULA/尾部点号拦截）、严格 `session_id` 与浏览器资料目录隔离校验，同步 `.engineering-guard` 元数据并完成全量回归验证（248 passed）。
+
 ## 0.2.0 — 2026-11-27
 
 ### Changed
