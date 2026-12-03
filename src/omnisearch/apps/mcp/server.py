@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -36,16 +38,40 @@ if TYPE_CHECKING:
     from omnisearch.runtime import OmniRuntime
 
 __all__ = [
+    "LITE_MCP_TOOLS",
     "AgentDiscoveryResult",
     "AgentPlannedQuery",
     "AgentSubQuestion",
     "_build_agent_plan",
     "_plan_channel_summary",
     "_research_records_with_evidence",
+    "build_mcp_server",
     "mcp",
     "run",
     "runtime",
 ]
+
+LITE_MCP_TOOLS: frozenset[str] = frozenset(
+    {
+        "search",
+        "map_site",
+        "fetch_page",
+        "extract_structured",
+        "interact_page",
+        "search_documents",
+        "research_start",
+        "research_status",
+        "research_get_result",
+        "get_provider_diagnostics",
+    }
+)
+
+_LITE_INSTRUCTIONS = (
+    "Use search for fast lookups, map_site for site discovery, fetch_page for HTML/PDF/Office/"
+    "Wikipedia acquisition, extract_structured for JSON-Schema extraction with citations, "
+    "interact_page for dynamic page actions (pass close_session=true on final step), and "
+    "research_start/research_status/research_get_result for deep multi-round investigations."
+)
 
 async def _aclose_runtime() -> None:
     global _runtime
@@ -394,28 +420,79 @@ def get_provider_diagnostics(hours: int = 24, limit: int = 100) -> dict[str, Any
 register_vnext_tools(mcp, runtime)
 
 
+def build_mcp_server(profile: str = "full") -> MCPServer:
+    """Return the full 24-tool MCPServer or a trimmed 10-tool lite server."""
+    if profile == "full":
+        return mcp
+    if profile == "lite":
+        profiled = MCPServer(
+            "OmniSearch",
+            description=mcp.description,
+            version=mcp.version,
+            instructions=_LITE_INSTRUCTIONS,
+        )
+        for tool in mcp._tool_manager.list_tools():
+            if tool.name in LITE_MCP_TOOLS:
+                profiled.add_tool(
+                    tool.fn,
+                    name=tool.name,
+                    title=tool.title,
+                    description=tool.description,
+                    annotations=tool.annotations,
+                    icons=tool.icons,
+                    meta=tool.meta,
+                )
+        return profiled
+    raise ValueError(f"unsupported MCP profile: {profile}")
+
+
+async def _mcp_maintenance_loop(interval_seconds: float = 21_600.0) -> None:
+    """Run periodic runtime cleanup in single-process HTTP mode without eager startup work."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        engine = _runtime
+        if engine is not None and getattr(engine, "maintenance", None) is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(
+                    engine.maintenance.run_once,
+                    active_profile_dirs=engine.active_chrome_profile_dirs(),
+                )
+
+
 async def _serve_mcp(args: argparse.Namespace) -> None:
+    profile = getattr(args, "profile", "full")
+    active_mcp = build_mcp_server(profile)
+    maintenance_task = (
+        asyncio.create_task(_mcp_maintenance_loop()) if args.transport != "stdio" else None
+    )
     try:
         if args.transport == "stdio":
-            await mcp.run_stdio_async()
+            await active_mcp.run_stdio_async()
         else:
             # Stateless HTTP logs "Terminating session: None" at INFO on every call.
             logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
-            await mcp.run_streamable_http_async(
+            await active_mcp.run_streamable_http_async(
                 host=args.host,
                 port=args.port,
                 stateless_http=True,
                 json_response=True,
             )
     finally:
+        if maintenance_task is not None:
+            maintenance_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance_task
         await _aclose_runtime()
 
 
 def run() -> None:
+    raw_profile = os.environ.get("OMNISEARCH_MCP_PROFILE", "full").strip().lower() or "full"
+    default_profile = raw_profile if raw_profile in {"lite", "full"} else "full"
     parser = argparse.ArgumentParser()
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8010)
+    parser.add_argument("--profile", choices=["lite", "full"], default=default_profile)
     args = parser.parse_args()
     asyncio.run(_serve_mcp(args))
 

@@ -1,6 +1,8 @@
 param(
     [ValidateSet("Install", "Register", "Uninstall", "Start", "Ensure", "Stop", "Status")]
     [string]$Action = "Ensure",
+    [ValidateSet("Lite", "Full")]
+    [string]$Mode = "Lite",
     [switch]$Quiet
 )
 
@@ -28,7 +30,7 @@ $RSSHubRoot = Join-Path (Split-Path -Parent $ProjectRoot) "RSSHub"
 $NodeCommand = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 $RuntimeMutexName = "Local\OmniSearch-Agent-Runtime"
 
-function Get-ServiceDefinitions {
+function Get-AllServiceDefinitions([string]$McpProfile = "lite") {
     @(
         @{
             Name = "api"
@@ -46,7 +48,7 @@ function Get-ServiceDefinitions {
         @{
             Name = "mcp"
             Command = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-mcp.exe")
-            Arguments = @("--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8010")
+            Arguments = @("--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8010", "--profile", $McpProfile)
             WorkingDirectory = $ProjectRoot
             Port = 8010
         },
@@ -60,6 +62,13 @@ function Get-ServiceDefinitions {
             Marker = "dist/index.mjs"
         }
     )
+}
+
+function Get-ServiceDefinitions {
+    if ($Mode -eq "Full") {
+        return @(Get-AllServiceDefinitions -McpProfile "full")
+    }
+    return @(Get-AllServiceDefinitions -McpProfile "lite" | Where-Object { $_.Name -eq "mcp" })
 }
 
 function Get-PidPath([string]$Name) {
@@ -321,8 +330,10 @@ function Ensure-Services {
     if (-not (Test-Path -LiteralPath $Python)) {
         throw "Python virtual environment is missing: $Python"
     }
-    if ([string]::IsNullOrWhiteSpace($NodeCommand) -or
-        -not (Test-Path -LiteralPath (Join-Path $RSSHubRoot "dist\index.mjs"))) {
+    if ($Mode -eq "Full" -and (
+        [string]::IsNullOrWhiteSpace($NodeCommand) -or
+        -not (Test-Path -LiteralPath (Join-Path $RSSHubRoot "dist\index.mjs"))
+    )) {
         throw "RSSHub Windows build is missing. Expected Node.js and $RSSHubRoot\dist\index.mjs"
     }
     New-Item -ItemType Directory -Force -Path $ProcessDir, $LogDir | Out-Null
@@ -364,9 +375,14 @@ function Ensure-Services {
 
     if (-not $Quiet) {
         Write-Output "OmniSearch Windows native runtime is ready."
-        Write-Output "REST: http://127.0.0.1:8000/docs"
-        Write-Output "MCP:  http://127.0.0.1:8010/mcp"
-        Write-Output "RSSHub: http://127.0.0.1:1200"
+        if ($Mode -eq "Full") {
+            Write-Output "REST: http://127.0.0.1:8000/docs"
+            Write-Output "MCP:  http://127.0.0.1:8010/mcp (profile: full)"
+            Write-Output "RSSHub: http://127.0.0.1:1200"
+        }
+        else {
+            Write-Output "MCP:  http://127.0.0.1:8010/mcp (mode: Lite, profile: lite)"
+        }
         Show-Status
     }
 }
@@ -386,7 +402,7 @@ function Show-Status {
 }
 
 function Stop-Services {
-    foreach ($Service in Get-ServiceDefinitions) {
+    foreach ($Service in Get-AllServiceDefinitions) {
         Stop-ServiceProcess $Service
     }
     $StickyPidPath = Join-Path $RuntimeRoot "sticky-proxy\mihomo.pid"
@@ -414,12 +430,12 @@ function Register-RuntimeTask {
     $PowerShellPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $TaskAction = New-ScheduledTaskAction `
         -Execute $ConhostPath `
-        -Argument "--headless `"$PowerShellPath`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" Ensure -Quiet"
+        -Argument "--headless `"$PowerShellPath`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$PSCommandPath`" Ensure -Mode $Mode -Quiet"
     $TaskTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $RecoveryTrigger = New-ScheduledTaskTrigger `
         -Once `
         -At ([DateTime]::Now.AddMinutes(1)) `
-        -RepetitionInterval (New-TimeSpan -Minutes 2) `
+        -RepetitionInterval (New-TimeSpan -Minutes 5) `
         -RepetitionDuration (New-TimeSpan -Days 3650)
     $TaskSettings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries `
@@ -434,7 +450,7 @@ function Register-RuntimeTask {
         -Action $TaskAction `
         -Trigger @($TaskTrigger, $RecoveryTrigger) `
         -Settings $TaskSettings `
-        -Description "Supervise and recover OmniSearch REST, worker, RSSHub and Agent MCP runtime." `
+        -Description "Supervise and recover OmniSearch Agent MCP runtime ($Mode mode)." `
         -Force | Out-Null
     if (-not $Quiet) {
         Write-Output "Registered current-user supervisor task: $ScheduledTaskName"

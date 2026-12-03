@@ -4,10 +4,6 @@ $ScheduledTaskName = "OmniSearch-Agent-Runtime"
 
 function Test-OmniSearchQuickHealthy {
     try {
-        $ApiHealth = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 2
-        if ($ApiHealth.status -ne "ok") {
-            return $false
-        }
         $Headers = @{ Accept = "application/json, text/event-stream" }
         $Body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"antigravity-hook","version":"1.0"}}}'
         $McpHealth = Invoke-RestMethod `

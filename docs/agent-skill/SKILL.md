@@ -15,6 +15,11 @@ omnisearch init --transport http --url http://127.0.0.1:8010/mcp
 
 Supported clients: `claude_code`, `claude_desktop`, `cursor`, `windsurf`, `gemini_cli`, `codex`.
 
+## Lightweight Profile vs. Full Mode
+
+- **Default (`Lite`)**: `scripts/windows-native.ps1` defaults to `-Mode Lite`, running a single `omnisearch-mcp --profile lite` daemon with the **10 core tools** (`search`, `map_site`, `fetch_page`, `extract_structured`, `interact_page`, `search_documents`, `research_start`, `research_status`, `research_get_result`, `get_provider_diagnostics`) — cutting MCP schema overhead by >50% and eliminating idle REST/worker/RSSHub processes.
+- **Full Mode**: Pass `--profile full` to `omnisearch-mcp` (or `-Mode Full` to `windows-native.ps1`) to expose all **24 tools** alongside the REST API, standalone worker, and RSSHub services.
+
 ## Tool Hierarchy & Recommended Workflow
 
 1. **Fast Multi-Source Discovery** (`search`, `search_batch`, `search_sources`)

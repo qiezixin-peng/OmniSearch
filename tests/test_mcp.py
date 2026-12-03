@@ -463,3 +463,130 @@ async def test_mcp_serve_calls_runtime_aclose_on_shutdown(monkeypatch) -> None:
     await server._serve_mcp(argparse.Namespace(transport="stdio", host="127.0.0.1", port=8010))
     assert closed == 1
     assert server._runtime is None
+
+
+@pytest.mark.asyncio
+async def test_build_mcp_server_lite_profile_exposes_core_ten_and_keeps_full_intact() -> None:
+    import json
+
+    full_server = server.build_mcp_server("full")
+    lite_server = server.build_mcp_server("lite")
+    assert full_server is server.mcp
+
+    async with Client(full_server) as full_client:
+        full_tools = (await full_client.list_tools()).tools
+    async with Client(lite_server) as lite_client:
+        lite_tools = (await lite_client.list_tools()).tools
+
+    assert len(full_tools) == 24
+    assert {tool.name for tool in lite_tools} == set(server.LITE_MCP_TOOLS)
+    assert len(lite_tools) == 10
+
+    full_bytes = len(
+        json.dumps(
+            [tool.model_dump(mode="json", exclude_none=True) for tool in full_tools],
+            separators=(",", ":"),
+        )
+    )
+    lite_bytes = len(
+        json.dumps(
+            [tool.model_dump(mode="json", exclude_none=True) for tool in lite_tools],
+            separators=(",", ":"),
+        )
+    )
+    assert lite_bytes < full_bytes * 0.55
+
+    with pytest.raises(ValueError, match="unsupported MCP profile"):
+        server.build_mcp_server("invalid")
+
+
+@pytest.mark.asyncio
+async def test_mcp_serve_lite_profile_runs_profiled_server_and_closes_runtime(
+    monkeypatch,
+) -> None:
+    import argparse
+
+    seen: dict[str, object] = {}
+    closed = 0
+
+    class _FakeRuntime:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    original_builder = server.build_mcp_server
+
+    def tracking_builder(profile: str = "full"):
+        built = original_builder(profile)
+        seen["profile"] = profile
+        seen["tools"] = {tool.name for tool in built._tool_manager.list_tools()}
+
+        async def fake_stdio() -> None:
+            seen["ran"] = True
+
+        monkeypatch.setattr(built, "run_stdio_async", fake_stdio)
+        return built
+
+    monkeypatch.setattr(server, "_runtime", _FakeRuntime())
+    monkeypatch.setattr(server, "build_mcp_server", tracking_builder)
+    await server._serve_mcp(
+        argparse.Namespace(transport="stdio", host="127.0.0.1", port=8010, profile="lite")
+    )
+    assert seen["profile"] == "lite"
+    assert seen["tools"] == set(server.LITE_MCP_TOOLS)
+    assert seen["ran"] is True
+    assert closed == 1
+    assert server._runtime is None
+
+
+@pytest.mark.asyncio
+async def test_mcp_lite_interact_page_closes_session_with_empty_actions(
+    tmp_path, monkeypatch
+) -> None:
+    from omnisearch.services.acquisition import AcquiredDocument
+    from omnisearch.services.interact import PageInteractResult
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_lite_interact.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+
+    seen: dict[str, object] = {}
+
+    async def fake_interact(command):
+        seen["session_id"] = command.session_id
+        seen["actions"] = command.actions
+        seen["close_session"] = command.close_session
+        return PageInteractResult(
+            session_id=command.session_id or "lite-sess-1",
+            backend="ego",
+            final_url="https://example.com",
+            title="Closed",
+            actions_executed=0,
+            action_outputs=[],
+            document=AcquiredDocument(
+                url="https://example.com",
+                final_url="https://example.com",
+                content_type="text/html",
+                acquisition_mode="interact_ego",
+                text="Closed.",
+            ),
+        )
+
+    monkeypatch.setattr(engine.interactor, "interact", fake_interact)
+    try:
+        async with Client(server.build_mcp_server("lite")) as client:
+            res = await client.call_tool(
+                "interact_page",
+                {"session_id": "lite-sess-1", "actions": [], "close_session": True},
+            )
+            assert res.structured_content["session_id"] == "lite-sess-1"
+            assert seen == {"session_id": "lite-sess-1", "actions": [], "close_session": True}
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()

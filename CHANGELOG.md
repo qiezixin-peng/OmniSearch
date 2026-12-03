@@ -2,6 +2,15 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.3.1 — 2026-12-03
+
+### Changed
+
+- **轻量化单进程与精简 MCP 工具面默认模式**：
+  1. `omnisearch-mcp` 新增 `--profile lite|full`（并支持 `OMNISEARCH_MCP_PROFILE` 环境变量）：`lite` 模式仅暴露 10 个核心高频工具（`search`、`map_site`、`fetch_page`、`extract_structured`、`interact_page`、`search_documents`、`research_start`、`research_status`、`research_get_result`、`get_provider_diagnostics`），工具 Schema 体积压缩超过 50%；完整 24 工具模式通过 `--profile full` 完整保留。
+  2. Windows 原生启动脚本 [windows-native.ps1](scripts/windows-native.ps1) 新增 `-Mode Lite|Full`（默认 `Lite`）：默认仅常驻单进程 `omnisearch-mcp`（附带惰性 6 小时后台维护协程与 5 分钟健康巡检计划任务），不再默认拉起独立 `omnisearch-api`、`omnisearch-worker` 与 `rsshub`，大幅降低常驻内存；需要 REST 接口或 RSSHub 时可通过 `-Mode Full` 一键恢复四服务模式。
+  3. 更新 [antigravity-session-start.ps1](scripts/antigravity-session-start.ps1) 健康探针，仅探测 `127.0.0.1:8010/mcp` 避免在 `Lite` 单进程模式下误触发恢复。
+
 ## 0.3.0 — 2026-12-03
 
 ### Added & Changed
