@@ -93,3 +93,39 @@ def test_api_diagnostics_alias_and_maintenance_endpoint(tmp_path, monkeypatch) -
             "chrome_profiles_removed",
         }
     get_settings.cache_clear()
+
+
+def test_api_map_site_endpoint(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.site_map import MappedUrl, SiteMapReport
+
+    monkeypatch.setenv(
+        "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'map_api.db').as_posix()}"
+    )
+    from omnisearch.config import get_settings
+
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        async def fake_map(command):
+            return SiteMapReport(
+                seed_url=command.seed_url,
+                urls=[
+                    MappedUrl(
+                        url="https://example.com/docs",
+                        source="sitemap",
+                        relevance_score=1.0,
+                    )
+                ],
+                sitemaps_checked=["https://example.com/sitemap.xml"],
+                total_discovered=1,
+                skipped_by_robots=0,
+                stopped_reason="exhausted",
+            )
+
+        monkeypatch.setattr(app.state.site_mapper, "map", fake_map)
+        resp = client.post(
+            "/v1/map-site",
+            json={"seed_url": "https://example.com", "search": "docs"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["urls"][0]["url"] == "https://example.com/docs"
+    get_settings.cache_clear()

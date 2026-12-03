@@ -35,6 +35,7 @@ async def test_mcp_exposes_agent_first_tools(tmp_path, monkeypatch) -> None:
             "fetch_page",
             "fetch_batch",
             "crawl_site",
+            "map_site",
             "get_document",
             "search_documents",
             "list_sources",
@@ -289,6 +290,49 @@ async def test_mcp_diagnostics_runtime_and_research_start_normalizes_aliases(
         for task in list(server._background_tasks):
             task.cancel()
         server._background_tasks.clear()
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_map_site_calls_runtime_mapper(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.site_map import MappedUrl, SiteMapReport
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_map.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+
+    async def fake_map(command):
+        return SiteMapReport(
+            seed_url=command.seed_url,
+            urls=[
+                MappedUrl(
+                    url="https://example.com/guide",
+                    source="sitemap",
+                    relevance_score=0.9,
+                )
+            ],
+            sitemaps_checked=["https://example.com/sitemap.xml"],
+            total_discovered=1,
+            skipped_by_robots=0,
+            stopped_reason="exhausted",
+        )
+
+    monkeypatch.setattr(engine.site_mapper, "map", fake_map)
+    try:
+        async with Client(server.mcp) as client:
+            result = await client.call_tool(
+                "map_site",
+                {"seed_url": "https://example.com", "search": "guide"},
+            )
+            assert result.structured_content["urls"][0]["url"] == "https://example.com/guide"
+    finally:
         server._runtime = None
         engine.close()
         get_settings.cache_clear()

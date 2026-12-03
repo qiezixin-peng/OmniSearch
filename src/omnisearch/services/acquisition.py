@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -17,6 +18,13 @@ def extract_pdf(content: bytes):
     from omnisearch.extractors.pdf import extract_pdf as parse_pdf
 
     return parse_pdf(content)
+
+
+def extract_office(content: bytes, fmt: str | None = None):
+    """Lazy boundary for OOXML office extraction."""
+    from omnisearch.extractors.office import extract_office as parse_office
+
+    return parse_office(content, fmt=fmt)
 
 
 class AcquisitionRequest(StrictModel):
@@ -71,8 +79,14 @@ class DocumentAcquisitionService:
             raise FetchPolicyError(f"robots.txt disallows OmniSearch from fetching {url}")
         if self._looks_like_pdf(url):
             return await self._fetch_pdf(command)
+        if self._looks_like_office(url):
+            return await self._fetch_office(command)
 
         attempts: list[str] = []
+        wikipedia_doc = await self._try_fetch_wikipedia(command, url, attempts)
+        if wikipedia_doc is not None:
+            return wikipedia_doc
+
         for mode, fetcher in self._fetch_chain(command):
             try:
                 profile = None
@@ -97,17 +111,27 @@ class DocumentAcquisitionService:
                 await validate_public_url(str(fetched.final_url))
                 if fetched.status_code >= 400:
                     raise AcquisitionError(f"HTTP status {fetched.status_code}")
-                if fetched.raw_bytes is not None and self._is_pdf_content(
-                    fetched.content_type, fetched.raw_bytes
-                ):
-                    return self._acquired_pdf(command, fetched, attempts)
+                if fetched.raw_bytes is not None:
+                    if self._is_pdf_content(fetched.content_type, fetched.raw_bytes):
+                        return self._acquired_pdf(command, fetched, attempts)
+                    office_fmt = self._detect_office_format(
+                        fetched.content_type,
+                        fetched.raw_bytes,
+                        str(fetched.final_url),
+                    )
+                    if office_fmt is not None:
+                        return self._acquired_office(
+                            command, fetched, office_fmt, attempts
+                        )
                 # HTML parsing pulls in lxml/trafilatura. Keep it out of API, MCP and
                 # worker startup until a document really needs to be extracted.
                 from omnisearch.extractors.html import extract_html, extract_links
 
-                text, metadata = extract_html(
-                    fetched.raw_html or "", fetched.markdown
-                ) if fetched.raw_html else (fetched.markdown.strip(), {})
+                text, metadata = (
+                    extract_html(fetched.raw_html or "", fetched.markdown)
+                    if fetched.raw_html
+                    else (fetched.markdown.strip(), {})
+                )
                 if len(text) < command.min_content_chars:
                     raise AcquisitionError("extracted content is too short")
                 return AcquiredDocument(
@@ -130,6 +154,61 @@ class DocumentAcquisitionService:
             except Exception as error:
                 attempts.append(f"{mode.value}: {type(error).__name__}: {error}")
         raise AcquisitionError("all acquisition modes failed; " + " | ".join(attempts))
+
+    async def _try_fetch_wikipedia(
+        self,
+        command: AcquisitionRequest,
+        url: str,
+        attempts: list[str],
+    ) -> AcquiredDocument | None:
+        from omnisearch.extractors.wikipedia import (
+            build_wikipedia_api_url,
+            parse_wikipedia_api_payload,
+            parse_wikipedia_url,
+        )
+
+        parsed = parse_wikipedia_url(url)
+        if parsed is None:
+            return None
+        lang, title = parsed
+        api_url = build_wikipedia_api_url(lang, title)
+        try:
+            await validate_public_url(api_url)
+            fetched = await self.http_fetcher.fetch(
+                FetchRequest(
+                    url=api_url,
+                    mode=FetchMode.HTTP,
+                    max_bytes=command.max_bytes,
+                    timeout_ms=12_000,
+                )
+            )
+            await validate_public_url(str(fetched.final_url))
+            if fetched.status_code >= 400:
+                raise AcquisitionError(f"HTTP status {fetched.status_code}")
+            payload = json.loads(fetched.raw_html or "")
+            text, metadata = parse_wikipedia_api_payload(payload)
+            if len(text) < command.min_content_chars:
+                raise AcquisitionError("extracted Wikipedia content is too short")
+            final_url = str(metadata.get("canonical_url") or command.url)
+            await validate_public_url(final_url)
+            return AcquiredDocument(
+                url=command.url,
+                final_url=final_url,
+                content_type="application/json",
+                acquisition_mode="wikipedia_api",
+                text=text,
+                metadata={
+                    **fetched.metadata,
+                    **metadata,
+                    "links": [],
+                    "attempts": attempts,
+                },
+            )
+        except (UnsafeUrlError, FetchPolicyError):
+            raise
+        except Exception as error:
+            attempts.append(f"wikipedia_api: {type(error).__name__}: {error}")
+            return None
 
     async def _can_fetch(self, url: str) -> bool:
         parts = urlsplit(url)
@@ -184,11 +263,44 @@ class DocumentAcquisitionService:
             raise AcquisitionError("PDF fetcher returned no binary content")
         return self._acquired_pdf(command, fetched, [])
 
+    async def _fetch_office(self, command: AcquisitionRequest) -> AcquiredDocument:
+        fetched = await self.http_fetcher.fetch(
+            FetchRequest(
+                url=command.url,
+                mode=FetchMode.HTTP,
+                max_bytes=command.max_bytes,
+                timeout_ms=45_000,
+            )
+        )
+        await validate_public_url(str(fetched.final_url))
+        if fetched.status_code >= 400:
+            raise AcquisitionError(f"HTTP status {fetched.status_code}")
+        if fetched.raw_bytes is None:
+            raise AcquisitionError("Office fetcher returned no binary content")
+        office_fmt = self._detect_office_format(
+            fetched.content_type,
+            fetched.raw_bytes,
+            str(fetched.final_url),
+        )
+        if office_fmt is None:
+            raise AcquisitionError("response is not a supported OOXML document")
+        return self._acquired_office(command, fetched, office_fmt, [])
+
     @staticmethod
     def _is_pdf_content(content_type: str | None, content: bytes) -> bool:
         return "application/pdf" in (content_type or "").lower() or content.startswith(
             b"%PDF-"
         )
+
+    @staticmethod
+    def _detect_office_format(
+        content_type: str | None,
+        content: bytes,
+        url: str = "",
+    ) -> str | None:
+        from omnisearch.extractors.office import detect_office_format
+
+        return detect_office_format(content_type, content, url)
 
     @staticmethod
     def _acquired_pdf(command, fetched, attempts: list[str]) -> AcquiredDocument:
@@ -204,5 +316,29 @@ class DocumentAcquisitionService:
         )
 
     @staticmethod
+    def _acquired_office(
+        command,
+        fetched,
+        office_fmt: str,
+        attempts: list[str],
+    ) -> AcquiredDocument:
+        text, pages, metadata = extract_office(fetched.raw_bytes, fmt=office_fmt)
+        return AcquiredDocument(
+            url=command.url,
+            final_url=fetched.final_url,
+            content_type=fetched.content_type,
+            acquisition_mode=f"office_{office_fmt}_http",
+            text=text,
+            pages=pages,
+            metadata={**fetched.metadata, **metadata, "attempts": attempts},
+        )
+
+    @staticmethod
     def _looks_like_pdf(url: str) -> bool:
         return url.lower().split("?", 1)[0].endswith(".pdf")
+
+    @staticmethod
+    def _looks_like_office(url: str) -> bool:
+        from omnisearch.extractors.office import looks_like_office_url
+
+        return looks_like_office_url(url)

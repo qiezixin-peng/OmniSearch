@@ -15,7 +15,12 @@ def test_extracts_main_html_content_and_metadata() -> None:
 
     assert "Method" in text
     assert "technical explanation" in text
-    assert metadata == {"title": "Watermark Research", "links_count": 1}
+    assert metadata["title"] == "Watermark Research"
+    assert metadata["links_count"] == 1
+    assert metadata["extraction_strategy"] in {"article_trafilatura", "docs_markdown"}
+    assert metadata["headings_count"] == 1
+    assert metadata["code_blocks_count"] == 0
+    assert metadata["tables_count"] == 0
 
 
 def test_extracts_pdf_with_page_boundaries() -> None:

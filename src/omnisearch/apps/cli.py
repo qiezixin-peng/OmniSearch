@@ -10,6 +10,7 @@ from omnisearch.runtime import build_runtime
 from omnisearch.services.acquisition import AcquisitionRequest
 from omnisearch.services.research import run_with_runtime_budget
 from omnisearch.services.search import QuickSearchCommand
+from omnisearch.services.site_map import SiteMapRequest
 
 
 def _print(value: Any) -> None:
@@ -58,6 +59,16 @@ async def execute(args: argparse.Namespace) -> None:
                     "stored": stored.model_dump(mode="json"),
                 }
             )
+        elif args.command == "map":
+            report = await runtime.site_mapper.map(
+                SiteMapRequest(
+                    seed_url=args.url,
+                    search=args.search,
+                    max_urls=args.max_urls,
+                    include_subdomains=args.include_subdomains,
+                )
+            )
+            _print(report.model_dump(mode="json"))
         elif args.command == "sources":
             _print([source.model_dump(mode="json") for source in runtime.sources.list()])
         elif args.command == "benchmark":
@@ -87,6 +98,11 @@ def parser() -> argparse.ArgumentParser:
     research.add_argument("--max-pages", type=int, default=30)
     fetch = commands.add_parser("fetch")
     fetch.add_argument("url")
+    site_map = commands.add_parser("map")
+    site_map.add_argument("url")
+    site_map.add_argument("--search")
+    site_map.add_argument("--max-urls", type=int, default=200)
+    site_map.add_argument("--include-subdomains", action="store_true")
     commands.add_parser("sources")
     benchmark = commands.add_parser("benchmark")
     benchmark.add_argument("suite", type=Path)

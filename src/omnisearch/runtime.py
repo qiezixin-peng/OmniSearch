@@ -56,6 +56,7 @@ from omnisearch.services.acquisition import DocumentAcquisitionService
 from omnisearch.services.crawl import SiteCrawler
 from omnisearch.services.research import ResearchExecutionService
 from omnisearch.services.search import MultiSourceSearchService
+from omnisearch.services.site_map import SiteMapper
 from omnisearch.storage.database import Database
 from omnisearch.storage.documents import DocumentRepository
 from omnisearch.storage.maintenance import RuntimeMaintenanceService
@@ -75,6 +76,7 @@ class OmniRuntime:
     search: MultiSourceSearchService
     acquisition: DocumentAcquisitionService
     crawler: SiteCrawler
+    site_mapper: SiteMapper
     research: ResearchExecutionService
     jobs: JobQueue
     provider_telemetry: ProviderTelemetryRepository
@@ -199,6 +201,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         browser_fallback_fetchers=browser_fallback_tuple,
     )
     crawler = SiteCrawler(acquisition, documents)
+    site_mapper = SiteMapper(safe_http)
     github_token = settings.github_token.get_secret_value() if settings.github_token else None
     brave_key = (
         settings.brave_search_api_key.get_secret_value() if settings.brave_search_api_key else None
@@ -358,6 +361,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         search=search,
         acquisition=acquisition,
         crawler=crawler,
+        site_mapper=site_mapper,
         research=research,
         jobs=jobs,
         provider_telemetry=provider_telemetry,

@@ -156,3 +156,79 @@ async def test_respects_robots_txt_when_requested(tmp_path: Path, monkeypatch) -
     assert [str(request.url) for request in http.requests] == [
         "https://example.com/robots.txt"
     ]
+
+
+@pytest.mark.asyncio
+async def test_wikipedia_api_fast_path_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    async def allow_url(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", allow_url)
+    wiki_json = (
+        '{"query":{"pages":[{"pageid":99,"title":"Audio watermark",'
+        '"canonicalurl":"https://en.wikipedia.org/wiki/Audio_watermark",'
+        '"categories":[{"title":"Category:Signal processing"}],'
+        '"extract":"Audio watermarking embeds imperceptible metadata into audio signals for '
+        'provenance tracking and verification across codecs."}]}}'
+    )
+    http = FakeFetcher(
+        result=FetchedDocument(
+            url="https://en.wikipedia.org/w/api.php?action=query",
+            final_url="https://en.wikipedia.org/w/api.php?action=query",
+            mode=FetchMode.HTTP,
+            status_code=200,
+            content_type="application/json",
+            markdown="",
+            raw_html=wiki_json,
+        )
+    )
+    service = DocumentAcquisitionService(
+        http,
+        FakeFetcher(error=AssertionError("browser should not run on wiki API success")),
+        FakeFetcher(error=AssertionError("ego should not run on wiki API success")),
+        tmp_path,
+    )
+
+    doc = await service.fetch(AcquisitionRequest(url="https://en.wikipedia.org/wiki/Audio_watermark"))
+    assert doc.acquisition_mode == "wikipedia_api"
+    assert "# Audio watermark" in doc.text
+    assert str(doc.final_url) == "https://en.wikipedia.org/wiki/Audio_watermark"
+
+
+@pytest.mark.asyncio
+async def test_acquires_office_docx_document(tmp_path: Path, monkeypatch) -> None:
+    import zipfile
+    from io import BytesIO
+
+    async def allow_url(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", allow_url)
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Quarterly benchmark verification report.</w:t></w:r></w:p>"
+            "</w:body></w:document>",
+        )
+    http = FakeFetcher(
+        result=FetchedDocument(
+            url="https://example.com/report.docx",
+            final_url="https://example.com/report.docx",
+            mode=FetchMode.HTTP,
+            status_code=200,
+            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            markdown="",
+            raw_bytes=buf.getvalue(),
+        )
+    )
+    service = DocumentAcquisitionService(
+        http,
+        FakeFetcher(error=AssertionError("browser must not run")),
+        FakeFetcher(error=AssertionError("ego must not run")),
+        tmp_path,
+    )
+    doc = await service.fetch(AcquisitionRequest(url="https://example.com/report.docx"))
+    assert doc.acquisition_mode == "office_docx_http"
+    assert "Quarterly benchmark verification report." in doc.text

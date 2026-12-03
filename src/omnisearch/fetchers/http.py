@@ -2,6 +2,11 @@ from urllib.parse import urljoin
 
 import httpx
 
+from omnisearch.extractors.office import (
+    OFFICE_CONTENT_TYPES,
+    detect_office_format,
+    looks_like_office_url,
+)
 from omnisearch.fetchers.base import ContentFetcher, FetchPolicyError
 from omnisearch.fetchers.models import FetchedDocument, FetchMode, FetchRequest
 from omnisearch.security import validate_public_url
@@ -34,6 +39,24 @@ class SafeHttpFetcher(ContentFetcher):
         ) as client:
             return await self._fetch(client, request)
 
+    @staticmethod
+    def _is_binary_document(
+        content_type: str | None,
+        content: bytes,
+        *urls: str,
+    ) -> bool:
+        lowered_ct = (content_type or "").lower()
+        if "application/pdf" in lowered_ct or content.startswith(b"%PDF-"):
+            return True
+        if any(office_ct in lowered_ct for office_ct in OFFICE_CONTENT_TYPES):
+            return True
+        if content.startswith(b"PK\x03\x04"):
+            if any(looks_like_office_url(u) for u in urls):
+                return True
+            if detect_office_format(content_type, content) is not None:
+                return True
+        return False
+
     async def _fetch(
         self, client: httpx.AsyncClient, request: FetchRequest
     ) -> FetchedDocument:
@@ -59,20 +82,21 @@ class SafeHttpFetcher(ContentFetcher):
                     chunks.append(chunk)
                 content = b"".join(chunks)
                 content_type = response.headers.get("content-type")
-                is_pdf = "application/pdf" in (content_type or "").lower() or content.startswith(
-                    b"%PDF-"
+                final_url = str(response.url)
+                is_binary = self._is_binary_document(
+                    content_type, content, str(request.url), final_url
                 )
                 encoding = response.encoding or "utf-8"
-                text = "" if is_pdf else content.decode(encoding, errors="replace")
+                text = "" if is_binary else content.decode(encoding, errors="replace")
                 return FetchedDocument(
                     url=request.url,
-                    final_url=str(response.url),
+                    final_url=final_url,
                     mode=FetchMode.HTTP,
                     status_code=response.status_code,
                     content_type=content_type,
                     markdown="",
                     raw_html=text or None,
-                    raw_bytes=content if is_pdf else None,
+                    raw_bytes=content if is_binary else None,
                     metadata={
                         "engine": "safe-httpx",
                         "redirects": redirect_count,

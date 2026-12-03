@@ -36,6 +36,7 @@ from omnisearch.services.search import (
     QuickSearchResponse,
     SourceHealth,
 )
+from omnisearch.services.site_map import SiteMapper, SiteMapReport, SiteMapRequest
 from omnisearch.storage.documents import DocumentRepository, StoredDocument
 from omnisearch.storage.repository import ResearchNotFound
 from omnisearch.storage.telemetry import ProviderTelemetryRepository
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.search_service = runtime.search
     app.state.acquisition_service = runtime.acquisition
     app.state.crawler = runtime.crawler
+    app.state.site_mapper = runtime.site_mapper
     app.state.document_repository = runtime.documents
     app.state.research_execution_service = runtime.research
     yield
@@ -131,6 +133,13 @@ def crawler_service(request: Request) -> SiteCrawler:
 
 
 CrawlerDep = Annotated[SiteCrawler, Depends(crawler_service)]
+
+
+def site_mapper_service(request: Request) -> SiteMapper:
+    return request.app.state.site_mapper
+
+
+SiteMapperDep = Annotated[SiteMapper, Depends(site_mapper_service)]
 
 
 def document_repository(request: Request) -> DocumentRepository:
@@ -235,6 +244,11 @@ async def fetch_page(
 @app.post("/v1/crawl-site", response_model=CrawlReport)
 async def crawl_site(command: CrawlRequest, crawler: CrawlerDep) -> CrawlReport:
     return await crawler.crawl(command)
+
+
+@app.post("/v1/map-site", response_model=SiteMapReport)
+async def map_site(command: SiteMapRequest, mapper: SiteMapperDep) -> SiteMapReport:
+    return await mapper.map(command)
 
 
 @app.post("/v1/search-documents")

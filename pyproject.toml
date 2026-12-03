@@ -13,9 +13,12 @@ authors = [{ name = "OmniSearch Team" }]
 dependencies = [
   "alembic>=1.14,<2",
   "cssselect>=1.2,<2",
+  "defusedxml>=0.7,<1",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
+  "jsonschema>=4.20,<5",
   "lxml>=5,<7",
+  "markdownify>=1.1,<2",
   "mcp>=2,<3",
   "opentelemetry-api>=1.30,<2",
   "pymupdf>=1.26,<2",
