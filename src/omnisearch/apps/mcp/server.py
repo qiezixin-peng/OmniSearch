@@ -47,6 +47,19 @@ __all__ = [
     "runtime",
 ]
 
+async def _aclose_runtime() -> None:
+    global _runtime
+    engine = _runtime
+    _runtime = None
+    pending = [task for task in list(_background_tasks) if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    if engine is not None:
+        await engine.aclose()
+
+
 mcp = MCPServer(
     "OmniSearch",
     description="Agent-first multilingual, multi-source research and acquisition engine",
@@ -381,28 +394,30 @@ def get_provider_diagnostics(hours: int = 24, limit: int = 100) -> dict[str, Any
 register_vnext_tools(mcp, runtime)
 
 
-def run() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8010)
-    args = parser.parse_args()
+async def _serve_mcp(args: argparse.Namespace) -> None:
     try:
         if args.transport == "stdio":
-            mcp.run(transport="stdio")
+            await mcp.run_stdio_async()
         else:
             # Stateless HTTP logs "Terminating session: None" at INFO on every call.
             logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
-            mcp.run(
-                transport="streamable-http",
+            await mcp.run_streamable_http_async(
                 host=args.host,
                 port=args.port,
                 stateless_http=True,
                 json_response=True,
             )
     finally:
-        if _runtime is not None:
-            _runtime.close()
+        await _aclose_runtime()
+
+
+def run() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8010)
+    args = parser.parse_args()
+    asyncio.run(_serve_mcp(args))
 
 
 if __name__ == "__main__":

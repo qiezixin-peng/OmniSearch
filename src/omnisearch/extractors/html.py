@@ -75,7 +75,7 @@ def _is_inside_main_or_article(node: Node) -> bool:
     return False
 
 
-def _select_clean_container(raw_html: str) -> Node | None:
+def _select_clean_container(raw_html: str) -> tuple[Node | None, bool]:
     clean_tree = HTMLParser(raw_html)
     for selector in _NOISE_SELECTORS:
         for node in clean_tree.css(selector):
@@ -86,10 +86,10 @@ def _select_clean_container(raw_html: str) -> Node | None:
     for selector in _CONTAINER_SELECTORS:
         candidate = clean_tree.css_first(selector)
         if candidate is not None and candidate.text(strip=True):
-            return candidate
+            return candidate, True
     if clean_tree.body is not None:
-        return clean_tree.body
-    return clean_tree.root
+        return clean_tree.body, False
+    return clean_tree.root, False
 
 
 def _render_docs_markdown(container: Node | None) -> str:
@@ -117,7 +117,7 @@ def extract_html(
     title_node = original_tree.css_first("title")
     links_count = len(original_tree.css("a[href]"))
 
-    container = _select_clean_container(raw_html)
+    container, is_semantic_container = _select_clean_container(raw_html)
     pre_count = len(container.css("pre")) if container is not None else 0
     heading_count = len(container.css("h1, h2, h3, h4")) if container is not None else 0
     table_count = len(container.css("table")) if container is not None else 0
@@ -170,7 +170,8 @@ def extract_html(
                 or len(docs_markdown) >= len(trafilatura_text) * 0.5
             )
         ) or (
-            bool(trafilatura_text)
+            is_semantic_container
+            and bool(trafilatura_text)
             and bool(docs_markdown)
             and len(trafilatura_text) < len(docs_markdown) * 0.5
         )
@@ -220,8 +221,12 @@ def extract_links(raw_html: str, base_url: str, *, limit: int = 500) -> list[str
         parts = urlsplit(absolute)
         if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
             continue
-        host = parts.hostname.lower()
-        port = parts.port
+        raw_host = parts.hostname.lower()
+        host = f"[{raw_host}]" if ":" in raw_host else raw_host
+        try:
+            port = parts.port
+        except ValueError:
+            continue
         if (
             port
             and not (parts.scheme.lower() == "http" and port == 80)

@@ -42,7 +42,10 @@ InteractorDep = Annotated[PageInteractionService, Depends(interactor_service)]
 
 @router.post("/v1/map-site", response_model=SiteMapReport)
 async def map_site(command: SiteMapRequest, mapper: SiteMapperDep) -> SiteMapReport:
-    return await mapper.map(command)
+    try:
+        return await mapper.map(command)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @router.post("/v1/extract-structured", response_model=StructuredExtractResult)

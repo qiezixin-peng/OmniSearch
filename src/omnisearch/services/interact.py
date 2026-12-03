@@ -1,6 +1,4 @@
 import asyncio
-from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -9,8 +7,16 @@ from pydantic import Field, HttpUrl, model_validator
 
 from omnisearch.domain.models import StrictModel
 from omnisearch.fetchers.ego import EgoBrowserFetcher, EgoBrowserUnavailable
-from omnisearch.security import validate_public_url
+from omnisearch.security import UnsafeUrlError, validate_public_url
 from omnisearch.services.acquisition import AcquiredDocument
+from omnisearch.services.interact_backends import (
+    InteractSession,
+    cleanup_unsafe_session,
+    close_interact_entry,
+    evict_oldest_session,
+    finalize_session_state,
+    run_patchright_session,
+)
 from omnisearch.storage.documents import DocumentRepository, StoredDocument
 
 _CHALLENGE_MARKERS = (
@@ -52,7 +58,12 @@ class PageAction(StrictModel):
 
 class PageInteractRequest(StrictModel):
     url: HttpUrl | None = None
-    session_id: str | None = Field(default=None, min_length=1, max_length=120)
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]{1,64}$",
+    )
     backend: Literal["auto", "ego", "patchright"] = "auto"
     actions: list[PageAction] = Field(default_factory=list, max_length=30)
     keep_session: bool = True
@@ -81,19 +92,12 @@ class PageInteractResult(StrictModel):
     stored: StoredDocument | None = None
 
 
-@dataclass
-class _InteractSession:
-    session_id: str
-    backend: Literal["ego", "patchright"]
-    last_url: str
-    ego_task_space_id: int | None = None
-    manager: Any = None
-    context: Any = None
-    page: Any = None
-
-
-def _looks_like_challenge_or_login(title: str | None, text: str) -> bool:
-    haystack = f"{title or ''}\n{text[:2000]}".lower()
+def _looks_like_challenge_or_login(
+    title: str | None,
+    text: str,
+    raw_html: str = "",
+) -> bool:
+    haystack = f"{title or ''}\n{text[:2000]}\n{raw_html[:20000]}".lower()
     return any(marker in haystack for marker in _CHALLENGE_MARKERS)
 
 
@@ -118,7 +122,7 @@ class PageInteractionService:
         self.patchright_channel = patchright_channel
         self.max_sessions = max_sessions
         self._patchright_runner = patchright_runner
-        self._sessions: dict[str, _InteractSession] = {}
+        self._sessions: dict[str, InteractSession] = {}
         self._lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -128,6 +132,16 @@ class PageInteractionService:
             self._loop = loop
             self._lock = asyncio.Lock()
         return self._lock
+
+    def active_profile_dirs(self) -> set[Path]:
+        return {
+            session.profile_dir.expanduser().resolve()
+            for session in self._sessions.values()
+            if session.profile_dir is not None
+        }
+
+    async def _evict_oldest_if_full(self) -> None:
+        await evict_oldest_session(self._sessions, self.max_sessions, self.ego_fetcher)
 
     async def interact(self, request: PageInteractRequest) -> PageInteractResult:
         lock = self._ensure_lock()
@@ -145,48 +159,47 @@ class PageInteractionService:
             backend = self._choose_backend(request, existing)
             action_dicts = [action.model_dump(mode="json") for action in request.actions]
 
-            if backend == "ego":
-                try:
-                    payload = await self.ego_fetcher.interact(
-                        url=str(request.url) if request.url is not None else None,
-                        actions=action_dicts,
-                        ego_task_space_id=existing.ego_task_space_id if existing else None,
-                        task_name=f"OmniSearch interact {session_id}",
-                        timeout_ms=request.timeout_ms,
-                        keep_session=(request.keep_session or request.handoff_to_user),
-                        close_session=request.close_session,
-                    )
-                except EgoBrowserUnavailable:
-                    if request.backend == "ego" or request.handoff_to_user or (
-                        existing and existing.backend == "ego"
-                    ):
-                        raise
-                    backend = "patchright"
-                    payload = await self._run_patchright(
-                        session_id=session_id,
-                        existing=existing,
-                        url=str(request.url) if request.url is not None else None,
-                        actions=action_dicts,
-                        timeout_ms=request.timeout_ms,
-                        keep_session=(request.keep_session or request.handoff_to_user),
-                        close_session=request.close_session,
-                    )
-            else:
-                payload = await self._run_patchright(
+            if (
+                existing is None
+                and (request.keep_session or request.handoff_to_user)
+                and not request.close_session
+            ):
+                await self._evict_oldest_if_full()
+
+            live_patchright: InteractSession | None = None
+            try:
+                backend, payload, live_patchright = await self._execute_backend(
+                    request=request,
                     session_id=session_id,
                     existing=existing,
-                    url=str(request.url) if request.url is not None else None,
-                    actions=action_dicts,
-                    timeout_ms=request.timeout_ms,
-                    keep_session=(request.keep_session or request.handoff_to_user),
-                    close_session=request.close_session,
+                    backend=backend,
+                    action_dicts=action_dicts,
                 )
+            except UnsafeUrlError as error:
+                await self._cleanup_on_unsafe_url(
+                    session_id=session_id,
+                    existing=existing,
+                    live_patchright=live_patchright,
+                    ego_task_space_id=getattr(error, "ego_task_space_id", None),
+                )
+                raise
 
             final_url = str(
                 payload.get("finalUrl")
                 or (str(request.url) if request.url else existing.last_url)
             )
-            await validate_public_url(final_url)
+            try:
+                await validate_public_url(final_url)
+            except UnsafeUrlError:
+                await self._cleanup_on_unsafe_url(
+                    session_id=session_id,
+                    existing=existing,
+                    live_patchright=live_patchright,
+                    ego_task_space_id=(
+                        payload.get("taskSpaceId") if backend == "ego" else None
+                    ),
+                )
+                raise
 
             raw_html = str(payload.get("html") or "")
             fallback_text = str(payload.get("text") or "")
@@ -199,7 +212,8 @@ class PageInteractionService:
             )
             title = payload.get("title") or html_meta.get("title")
             handoff_required = bool(
-                request.handoff_to_user or _looks_like_challenge_or_login(title, text)
+                request.handoff_to_user
+                or _looks_like_challenge_or_login(title, text, raw_html)
             )
             links = extract_links(raw_html, final_url) if raw_html.strip() else []
             document = AcquiredDocument(
@@ -222,32 +236,16 @@ class PageInteractionService:
                 else None
             )
 
-            should_keep = (request.keep_session or handoff_required) and not request.close_session
-            if should_keep:
-                if existing is None and len(self._sessions) >= self.max_sessions:
-                    oldest_key = next(iter(self._sessions))
-                    await self._close_entry(self._sessions.pop(oldest_key))
-                if backend == "ego":
-                    self._sessions[session_id] = _InteractSession(
-                        session_id=session_id,
-                        backend="ego",
-                        last_url=final_url,
-                        ego_task_space_id=payload.get("taskSpaceId"),
-                    )
-                else:
-                    current = self._sessions.get(session_id)
-                    if current is not None:
-                        current.last_url = final_url
-                    else:
-                        self._sessions[session_id] = _InteractSession(
-                            session_id=session_id,
-                            backend="patchright",
-                            last_url=final_url,
-                        )
-            else:
-                popped = self._sessions.pop(session_id, None)
-                if popped is not None:
-                    await self._close_entry(popped)
+            await self._finalize_session_state(
+                session_id=session_id,
+                backend=backend,
+                final_url=final_url,
+                payload=payload,
+                existing=existing,
+                live_patchright=live_patchright,
+                should_keep=(request.keep_session or handoff_required)
+                and not request.close_session,
+            )
 
             outputs = list(payload.get("actionOutputs") or [])
             return PageInteractResult(
@@ -263,10 +261,104 @@ class PageInteractionService:
                 stored=stored,
             )
 
+    async def _execute_backend(
+        self,
+        *,
+        request: PageInteractRequest,
+        session_id: str,
+        existing: InteractSession | None,
+        backend: Literal["ego", "patchright"],
+        action_dicts: list[dict[str, Any]],
+    ) -> tuple[Literal["ego", "patchright"], dict[str, Any], InteractSession | None]:
+        url = str(request.url) if request.url is not None else None
+        keep_or_handoff = request.keep_session or request.handoff_to_user
+        if backend == "ego":
+            try:
+                payload = await self.ego_fetcher.interact(
+                    url=url,
+                    actions=action_dicts,
+                    ego_task_space_id=existing.ego_task_space_id if existing else None,
+                    task_name=f"OmniSearch interact {session_id}",
+                    timeout_ms=request.timeout_ms,
+                    keep_session=keep_or_handoff,
+                    close_session=request.close_session,
+                    challenge_markers=_CHALLENGE_MARKERS,
+                )
+                return "ego", payload, None
+            except EgoBrowserUnavailable:
+                if (
+                    request.backend == "ego"
+                    or request.handoff_to_user
+                    or (existing and existing.backend == "ego")
+                ):
+                    raise
+                payload, live_patchright = await self._run_patchright(
+                    session_id=session_id,
+                    existing=existing,
+                    url=url,
+                    actions=action_dicts,
+                    timeout_ms=request.timeout_ms,
+                    keep_session=keep_or_handoff,
+                    close_session=request.close_session,
+                )
+                return "patchright", payload, live_patchright
+
+        payload, live_patchright = await self._run_patchright(
+            session_id=session_id,
+            existing=existing,
+            url=url,
+            actions=action_dicts,
+            timeout_ms=request.timeout_ms,
+            keep_session=keep_or_handoff,
+            close_session=request.close_session,
+        )
+        return "patchright", payload, live_patchright
+
+    async def _cleanup_on_unsafe_url(
+        self,
+        *,
+        session_id: str,
+        existing: InteractSession | None,
+        live_patchright: InteractSession | None,
+        ego_task_space_id: int | None,
+    ) -> None:
+        await cleanup_unsafe_session(
+            sessions=self._sessions,
+            session_id=session_id,
+            existing=existing,
+            live_patchright=live_patchright,
+            ego_task_space_id=ego_task_space_id,
+            ego_fetcher=self.ego_fetcher,
+        )
+
+    async def _finalize_session_state(
+        self,
+        *,
+        session_id: str,
+        backend: Literal["ego", "patchright"],
+        final_url: str,
+        payload: dict[str, Any],
+        existing: InteractSession | None,
+        live_patchright: InteractSession | None,
+        should_keep: bool,
+    ) -> None:
+        await finalize_session_state(
+            sessions=self._sessions,
+            max_sessions=self.max_sessions,
+            ego_fetcher=self.ego_fetcher,
+            session_id=session_id,
+            backend=backend,
+            final_url=final_url,
+            payload=payload,
+            existing=existing,
+            live_patchright=live_patchright,
+            should_keep=should_keep,
+        )
+
     @staticmethod
     def _choose_backend(
         request: PageInteractRequest,
-        existing: _InteractSession | None,
+        existing: InteractSession | None,
     ) -> Literal["ego", "patchright"]:
         if existing is not None:
             if request.backend != "auto" and request.backend != existing.backend:
@@ -283,15 +375,15 @@ class PageInteractionService:
         self,
         *,
         session_id: str,
-        existing: _InteractSession | None,
+        existing: InteractSession | None,
         url: str | None,
         actions: list[dict[str, Any]],
         timeout_ms: int,
         keep_session: bool,
         close_session: bool,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], InteractSession]:
         if self._patchright_runner is not None:
-            return await self._patchright_runner(
+            payload = await self._patchright_runner(
                 session_id=session_id,
                 url=url,
                 actions=actions,
@@ -299,96 +391,23 @@ class PageInteractionService:
                 keep_session=keep_session,
                 close_session=close_session,
             )
-
-        from patchright.async_api import async_playwright
-
-        session = existing
-        if session is None or session.page is None:
-            profile_dir = self.chrome_profile_root / "interact" / session_id
-            profile_dir.mkdir(parents=True, exist_ok=True)
-            manager = async_playwright()
-            playwright = await manager.__aenter__()
-            launch_args = (
-                ["--disable-gpu", "--disable-software-rasterizer"] if self.headless else []
-            )
-            context = await playwright.chromium.launch_persistent_context(
-                str(profile_dir),
-                channel=self.patchright_channel,
-                headless=self.headless,
-                args=launch_args,
-            )
-            page = context.pages[0] if context.pages else await context.new_page()
-            session = _InteractSession(
+            session = existing or InteractSession(
                 session_id=session_id,
                 backend="patchright",
                 last_url=url or "",
-                manager=manager,
-                context=context,
-                page=page,
             )
-            self._sessions[session_id] = session
-
-        page = session.page
-        outputs: list[dict[str, Any]] = []
-        try:
-            if url is not None:
-                await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
-            for idx, action in enumerate(actions):
-                act_type = action["type"]
-                act_timeout = int(action.get("timeout_ms") or 10_000)
-                if act_type == "click":
-                    await page.click(action["selector"], timeout=act_timeout)
-                    outputs.append({"index": idx, "type": "click", "status": "ok"})
-                elif act_type == "fill":
-                    await page.fill(
-                        action["selector"], action.get("value") or "", timeout=act_timeout
-                    )
-                    outputs.append({"index": idx, "type": "fill", "status": "ok"})
-                elif act_type == "press":
-                    if action.get("selector"):
-                        await page.press(
-                            action["selector"], action["value"], timeout=act_timeout
-                        )
-                    else:
-                        await page.keyboard.press(action["value"])
-                    outputs.append({"index": idx, "type": "press", "status": "ok"})
-                elif act_type == "wait_selector":
-                    await page.wait_for_selector(action["selector"], timeout=act_timeout)
-                    outputs.append({"index": idx, "type": "wait_selector", "status": "ok"})
-                elif act_type == "wait_ms":
-                    await page.wait_for_timeout(act_timeout)
-                    outputs.append({"index": idx, "type": "wait_ms", "status": "ok"})
-                elif act_type == "scroll":
-                    dy = int(action.get("delta_y") or 600)
-                    await page.evaluate("(delta) => window.scrollBy(0, delta)", dy)
-                    outputs.append({"index": idx, "type": "scroll", "status": "ok"})
-                elif act_type == "evaluate_text":
-                    extracted = await page.evaluate(
-                        "(sel) => document.querySelector(sel)?.innerText ?? ''",
-                        action["selector"],
-                    )
-                    outputs.append(
-                        {
-                            "index": idx,
-                            "type": "evaluate_text",
-                            "status": "ok",
-                            "text": extracted,
-                        }
-                    )
-            content = await page.evaluate(
-                "() => ({"
-                "finalUrl: location.href,"
-                "title: document.title,"
-                "contentType: document.contentType,"
-                "html: document.documentElement?.outerHTML ?? '',"
-                "text: (document.querySelector('main, article') ?? document.body)?.innerText ?? ''"
-                "})"
-            )
-            return {**content, "actionOutputs": outputs}
-        finally:
-            if close_session or not keep_session:
-                self._sessions.pop(session_id, None)
-                await self._close_entry(session)
+            return payload, session
+        return await run_patchright_session(
+            session_id=session_id,
+            existing=existing,
+            chrome_profile_root=self.chrome_profile_root,
+            headless=self.headless,
+            patchright_channel=self.patchright_channel,
+            url=url,
+            actions=actions,
+            timeout_ms=timeout_ms,
+            url_validator=validate_public_url,
+        )
 
     async def close(self, session_id: str) -> bool:
         lock = self._ensure_lock()
@@ -407,19 +426,5 @@ class PageInteractionService:
             for session in sessions:
                 await self._close_entry(session)
 
-    async def _close_entry(self, session: _InteractSession) -> None:
-        if session.backend == "ego" and session.ego_task_space_id is not None:
-            with suppress(Exception):
-                await self.ego_fetcher.interact(
-                    url=None,
-                    actions=[],
-                    ego_task_space_id=session.ego_task_space_id,
-                    keep_session=False,
-                    close_session=True,
-                )
-        if session.context is not None:
-            with suppress(Exception):
-                await session.context.close()
-        if session.manager is not None:
-            with suppress(Exception):
-                await session.manager.__aexit__(None, None, None)
+    async def _close_entry(self, session: InteractSession) -> None:
+        await close_interact_entry(session, self.ego_fetcher)

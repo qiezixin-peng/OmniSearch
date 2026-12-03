@@ -51,8 +51,12 @@ def _canonicalize_url(raw_url: str) -> str | None:
     scheme = parts.scheme.lower()
     if scheme not in {"http", "https"} or not parts.hostname:
         return None
-    host = parts.hostname.lower()
-    port = parts.port
+    raw_host = parts.hostname.lower()
+    host = f"[{raw_host}]" if ":" in raw_host else raw_host
+    try:
+        port = parts.port
+    except ValueError:
+        return None
     if (
         port
         and not (scheme == "http" and port == 80)

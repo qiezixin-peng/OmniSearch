@@ -152,3 +152,84 @@ def test_rejects_non_ooxml_zip_zip_bombs_and_xxe() -> None:
     )
     with pytest.raises(EntitiesForbidden):
         extract_office(xxe_docx, fmt="docx")
+
+
+def test_office_security_limits_streaming_cap_dedup_cols_and_traversal(monkeypatch) -> None:
+    from omnisearch.extractors.office import OfficeSecurityError, has_ooxml_marker
+    from omnisearch.extractors.office_zip import ReadBudget, read_xml_member
+
+    too_many = _zip_bytes({f"file_{i}.txt": "x" for i in range(505)})
+    assert has_ooxml_marker(too_many) is False
+
+    traversal_zip = _zip_bytes({"word/document.xml": "<w:document/>", "../evil.xml": "<x/>"})
+    with pytest.raises(OfficeSecurityError, match="unsafe OOXML archive member path"):
+        detect_office_format(None, traversal_zip)
+
+    # Per-member and cumulative streaming caps reject oversized XML without relying on headers
+    member_xml = (
+        f'<w:document><w:body><w:p><w:r><w:t>{"A" * 1000}</w:t></w:r></w:p></w:body></w:document>'
+    )
+    large_bytes = _zip_bytes({"word/document.xml": member_xml})
+    with (
+        zipfile.ZipFile(BytesIO(large_bytes)) as zf,
+        pytest.raises(OfficeSecurityError, match="uncompressed size limit"),
+    ):
+        read_xml_member(
+            zf,
+            "word/document.xml",
+            ReadBudget(max_total_bytes=2000, max_member_bytes=500),
+        )
+
+    c_text = "C" * 320
+    pair_bytes = _zip_bytes(
+        {
+            "docProps/core.xml": f"<core><title>{'B' * 320}</title></core>",
+            "word/document.xml": f"<document><body><t>{c_text}</t></body></document>",
+        }
+    )
+    with zipfile.ZipFile(BytesIO(pair_bytes)) as zf:
+        budget = ReadBudget(max_total_bytes=500, max_member_bytes=500)
+        assert read_xml_member(zf, "docProps/core.xml", budget) is not None
+        with pytest.raises(OfficeSecurityError, match="uncompressed size limit"):
+            read_xml_member(zf, "word/document.xml", budget)
+
+    # Deduplicated sheet r:id, External Relationship ignored, and ZZZZZZ1 OOM prevented
+    dupe_sheet_xlsx = _zip_bytes(
+        {
+            "xl/workbook.xml": (
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                "<sheets>"
+                '<sheet name="S1" sheetId="1" r:id="rId1"/>'
+                '<sheet name="S1Copy" sheetId="2" r:id="rId1"/>'
+                '<sheet name="Ext" sheetId="3" r:id="rIdExt"/>'
+                '<sheet name="Esc" sheetId="4" r:id="rIdEsc"/>'
+                "</sheets></workbook>"
+            ),
+            "xl/_rels/workbook.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rIdExt" TargetMode="External" Target="https://evil.invalid/s.xml"/>'
+                '<Relationship Id="rIdEsc" Target="../../outside.xml"/>'
+                "</Relationships>"
+            ),
+            "outside.xml": (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>SECRET</t></is></c>'
+                "</row></sheetData></worksheet>"
+            ),
+            "xl/worksheets/sheet1.xml": (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData><row r=\"1\">"
+                '<c r="A1" t="inlineStr"><is><t>Metric</t></is></c>'
+                '<c r="ZZZZZZ1" t="inlineStr"><is><t>HugeCol</t></is></c>'
+                "</row></sheetData></worksheet>"
+            ),
+        }
+    )
+    text, pages, meta = extract_office(dupe_sheet_xlsx)
+    assert len(pages) == 1
+    assert "Metric" in text
+    assert "SECRET" not in text
+    assert "HugeCol" not in text
+    assert meta["truncated"] is True

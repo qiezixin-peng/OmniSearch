@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from omnisearch.fetchers.base import ContentFetcher, FetchPolicyError
 from omnisearch.fetchers.models import FetchedDocument, FetchMode, FetchRequest
+from omnisearch.security import UnsafeUrlError
 
 
 class EgoBrowserUnavailable(RuntimeError):
@@ -16,6 +17,39 @@ class EgoBrowserUnavailable(RuntimeError):
 
 
 Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str, str]]]
+
+_JS_PUBLIC_URL_HELPERS = """function isPrivateIp4(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4 || !parts.every((p) => /^\\d+$/.test(p))) return false;
+  const nums = parts.map(Number);
+  if (nums.some((n) => n < 0 || n > 255)) return true;
+  const [a, b] = nums;
+  return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+}
+function isUnsafeHost(hostname) {
+  const h = hostname.replace(/^\\[|\\]$/g, "").toLowerCase();
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+  if (h.endsWith(".internal") || isPrivateIp4(h)) return true;
+  if (h.includes(":")) {
+    return ["::", "::1", "fe80:", "fc", "fd", "::ffff:"].some(
+      (p) => h === p || (p.length > 2 && h.startsWith(p))
+    );
+  }
+  return !h.includes(".");
+}
+function assertPublicPageUrl(rawUrl) {
+  if (!rawUrl || rawUrl === "about:blank") return;
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch {
+    throw Object.assign(new Error("OMNISEARCH_UNSAFE_URL: invalid URL"), { isUnsafeUrl: true });
+  }
+  const ok = parsed.protocol === "http:" || parsed.protocol === "https:";
+  if (!ok || isUnsafeHost(parsed.hostname)) {
+    throw Object.assign(new Error("OMNISEARCH_UNSAFE_URL: " + parsed.href), { isUnsafeUrl: true });
+  }
+}"""
 
 
 def _subprocess_options() -> dict[str, Any]:
@@ -29,6 +63,7 @@ class EgoBrowserFetcher(ContentFetcher):
     """Bridge to Ego Lite's documented CLI, TaskSpace, and Page APIs."""
 
     _result_marker = "OMNISEARCH_EGO_RESULT:"
+    _unsafe_marker = "OMNISEARCH_EGO_UNSAFE_URL:"
 
     def __init__(
         self,
@@ -39,6 +74,7 @@ class EgoBrowserFetcher(ContentFetcher):
     ) -> None:
         self.script_root = script_root.resolve()
         self.executable = executable
+        self._custom_runner = runner
         self._runner = runner or self._run_process
 
     async def fetch(self, request: FetchRequest) -> FetchedDocument:
@@ -49,9 +85,14 @@ class EgoBrowserFetcher(ContentFetcher):
         script_path.write_text(self._render_script(request), encoding="utf-8")
         try:
             entry = f"await import({json.dumps(script_path.as_uri())})"
-            code, stdout, stderr = await self._runner(
-                [self.executable, "nodejs", "-e", entry]
-            )
+            cmd = [self.executable, "nodejs", "-e", entry]
+            if self._custom_runner is not None:
+                code, stdout, stderr = await self._custom_runner(cmd)
+            else:
+                timeout_seconds = max(30.0, (request.timeout_ms / 1000.0) + 30.0)
+                code, stdout, stderr = await self._run_process(
+                    cmd, timeout_seconds=timeout_seconds
+                )
         finally:
             script_path.unlink(missing_ok=True)
         if code != 0:
@@ -138,11 +179,26 @@ try {{
 }}
 """
 
+    def _raise_if_unsafe_marker(self, output: str) -> None:
+        for line in reversed(output.splitlines()):
+            if line.startswith(self._unsafe_marker):
+                payload = json.loads(line[len(self._unsafe_marker) :])
+                msg = payload.get("detail") or "unsafe URL during interaction"
+                err = UnsafeUrlError(msg)
+                err.ego_task_space_id = payload.get("taskSpaceId")  # type: ignore[attr-defined]
+                raise err
+
     def _parse_result(self, stdout: str) -> dict[str, Any]:
+        self._raise_if_unsafe_marker(stdout)
         for line in reversed(stdout.splitlines()):
             if line.startswith(self._result_marker):
                 return json.loads(line[len(self._result_marker) :])
         raise EgoBrowserUnavailable("ego-browser returned no OmniSearch result payload")
+
+    async def _exec_script(self, cmd: Sequence[str], timeout_ms: int) -> tuple[int, str, str]:
+        if self._custom_runner is not None:
+            return await self._custom_runner(cmd)
+        return await self._run_process(cmd, timeout_seconds=max(30.0, (timeout_ms / 1000.0) + 30.0))
 
     async def interact(
         self,
@@ -154,6 +210,7 @@ try {{
         timeout_ms: int = 30_000,
         keep_session: bool = True,
         close_session: bool = False,
+        challenge_markers: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Execute declarative actions in an Ego TaskSpace and return page state."""
         self.script_root.mkdir(parents=True, exist_ok=True)
@@ -167,19 +224,21 @@ try {{
                 timeout_ms=timeout_ms,
                 keep_session=keep_session,
                 close_session=close_session,
+                challenge_markers=challenge_markers,
             ),
             encoding="utf-8",
         )
         try:
             entry = f"await import({json.dumps(script_path.as_uri())})"
-            code, stdout, stderr = await self._runner(
-                [self.executable, "nodejs", "-e", entry]
-            )
+            cmd = [self.executable, "nodejs", "-e", entry]
+            code, stdout, stderr = await self._exec_script(cmd, timeout_ms)
         finally:
             script_path.unlink(missing_ok=True)
+        combined = f"{stdout}\n{stderr}"
+        self._raise_if_unsafe_marker(combined)
         if code != 0:
             raise EgoBrowserUnavailable(stderr.strip() or "ego-browser interact failed")
-        return self._parse_result(f"{stdout}\n{stderr}")
+        return self._parse_result(combined)
 
     def _render_interact_script(
         self,
@@ -191,16 +250,37 @@ try {{
         timeout_ms: int,
         keep_session: bool,
         close_session: bool,
+        challenge_markers: Sequence[str] = (),
     ) -> str:
         space_id = json.dumps(ego_task_space_id)
         encoded_name = json.dumps(task_name, ensure_ascii=False)
         encoded_url = json.dumps(url)
         encoded_actions = json.dumps(actions, ensure_ascii=False)
+        encoded_markers = json.dumps(list(challenge_markers), ensure_ascii=False)
         marker = json.dumps(self._result_marker)
-        finish_line = (
-            "await task.finish({ keep: [] });" if (close_session or not keep_session) else ""
-        )
-        return f"""const SPACE_ID = {space_id};
+        unsafe_marker = json.dumps(self._unsafe_marker)
+        if close_session:
+            close_in_finally = "await task.finish({ keep: [] });"
+            closed_expr = "true"
+            auto_finish_block = ""
+        elif not keep_session:
+            close_in_finally = "if (!keepForHandoff) { await task.finish({ keep: [] }); }"
+            closed_expr = "!keepForHandoff"
+            auto_finish_block = """
+  const parts = [
+    content.title ?? "",
+    (content.text ?? "").slice(0, 2000),
+    (content.html ?? "").slice(0, 20000),
+  ];
+  const haystack = parts.join("\\n").toLowerCase();
+  keepForHandoff = CHALLENGE_MARKERS.some((m) => haystack.includes(m));"""
+        else:
+            close_in_finally = ""
+            closed_expr = "false"
+            auto_finish_block = ""
+        return f"""{_JS_PUBLIC_URL_HELPERS}
+const SPACE_ID = {space_id};
+const CHALLENGE_MARKERS = {encoded_markers};
 const entry = SPACE_ID === null
   ? undefined
   : (await listTaskSpaces()).find((item) => item.id === SPACE_ID);
@@ -216,10 +296,42 @@ const page = pages[0] ?? await task.adopt((await task.tabs())[0].page);
 const ACTIONS = {encoded_actions};
 const TARGET_URL = {encoded_url};
 const actionOutputs = [];
+let blockedUnsafeError = null;
+let keepForHandoff = false;
+if (typeof page.route === "function") {{
+  await page.route("**/*", async (route) => {{
+    const req = route.request();
+    const reqUrl = req.url();
+    const isNav = typeof req.isNavigationRequest === "function" ? req.isNavigationRequest() : false;
+    const isDataOrBlob = reqUrl.startsWith("data:") || reqUrl.startsWith("blob:");
+    if (reqUrl === "about:blank" || (isDataOrBlob && !isNav)) {{
+      await route.continue();
+      return;
+    }}
+    try {{
+      assertPublicPageUrl(reqUrl);
+    }} catch (err) {{
+      if (isNav || (typeof req.resourceType === "function" && req.resourceType() === "document")) {{
+        blockedUnsafeError = err;
+      }}
+      await route.abort("blockedbyclient");
+      return;
+    }}
+    await route.continue();
+  }});
+}}
+async function assertSafeState() {{
+  if (blockedUnsafeError) throw blockedUnsafeError;
+  if (typeof page.url === "function") {{
+    assertPublicPageUrl(await page.url());
+  }}
+}}
 try {{
   if (TARGET_URL !== null) {{
+    assertPublicPageUrl(TARGET_URL);
     await page.goto(TARGET_URL, {{ timeout: {timeout_ms} }});
     await page.waitForLoadState("domcontentloaded");
+    await assertSafeState();
   }}
   for (let i = 0; i < ACTIONS.length; i++) {{
     const action = ACTIONS[i];
@@ -247,12 +359,14 @@ try {{
       await page.evaluate((dy) => window.scrollBy(0, dy), action.delta_y ?? 600);
       actionOutputs.push({{ index: i, type: "scroll", status: "ok" }});
     }} else if (action.type === "evaluate_text") {{
+      await assertSafeState();
       const extracted = await page.evaluate(
         (sel) => document.querySelector(sel)?.innerText ?? "",
         action.selector
       );
       actionOutputs.push({{ index: i, type: "evaluate_text", status: "ok", text: extracted }});
     }}
+    await assertSafeState();
   }}
   const content = await page.evaluate(() => ({{
     finalUrl: location.href,
@@ -261,18 +375,34 @@ try {{
     html: document.documentElement?.outerHTML ?? "",
     text: (document.querySelector("main, article") ?? document.body)?.innerText ?? "",
   }}));
+  assertPublicPageUrl(content.finalUrl);
+  if (blockedUnsafeError) throw blockedUnsafeError;{auto_finish_block}
   console.log({marker} + JSON.stringify({{
     ...content,
     taskSpaceId: task.spaceId,
     actionOutputs,
+    closedInScript: {closed_expr},
   }}));
+}} catch (err) {{
+  const unsafeErr = blockedUnsafeError ?? (err && err.isUnsafeUrl ? err : null);
+  if (unsafeErr) {{
+    console.log({unsafe_marker} + JSON.stringify({{
+      taskSpaceId: task.spaceId,
+      detail: String(unsafeErr.message || unsafeErr),
+    }}));
+  }}
+  throw err;
 }} finally {{
-  {finish_line}
+  {close_in_finally}
 }}
 """
 
     @staticmethod
-    async def _run_process(args: Sequence[str]) -> tuple[int, str, str]:
+    async def _run_process(
+        args: Sequence[str],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, str, str]:
         try:
             process = await asyncio.create_subprocess_exec(
                 *args,
@@ -283,14 +413,27 @@ try {{
         except FileNotFoundError as error:
             raise EgoBrowserUnavailable("ego-browser executable was not found") from error
         try:
-            stdout, stderr = await process.communicate()
-        except asyncio.CancelledError:
+            coro = process.communicate()
+            if timeout_seconds is not None:
+                stdout, stderr = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            else:
+                stdout, stderr = await coro
+        except TimeoutError:
             process.terminate()
             try:
                 await asyncio.wait_for(process.wait(), timeout=3)
             except TimeoutError:
                 process.kill()
                 await process.wait()
+            raise EgoBrowserUnavailable("ego-browser execution timed out") from None
+        except BaseException:
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=3)
+                except TimeoutError:
+                    process.kill()
+                    await process.wait()
             raise
         return (
             process.returncode or 0,

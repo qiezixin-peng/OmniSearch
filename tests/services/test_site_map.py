@@ -168,3 +168,36 @@ async def test_site_mapper_falls_back_to_firecrawl_when_local_empty(monkeypatch)
     sources = {str(item.url): item.source for item in report.urls}
     assert sources["https://example.com/pricing"] == "firecrawl"
     assert sources["https://example.com/docs"] == "firecrawl"
+
+
+@pytest.mark.asyncio
+async def test_site_mapper_handles_bad_ports_and_ipv6_brackets(monkeypatch) -> None:
+    from omnisearch.services.site_map import _canonicalize_url
+
+    assert _canonicalize_url("https://example.com:bad/path") is None
+    assert _canonicalize_url("https://example.com:99999/path") is None
+    assert _canonicalize_url("http://[2001:db8::1]:8080/docs?utm_medium=test") == (
+        "http://[2001:db8::1]:8080/docs"
+    )
+
+    async def allow(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.site_map.validate_public_url", allow)
+    fetcher = FakeHttpMapFetcher(
+        {
+            "https://example.com/": FetchedDocument(
+                url="https://example.com/",
+                final_url="https://example.com/",
+                mode=FetchMode.HTTP,
+                status_code=200,
+                content_type="text/html",
+                markdown="",
+                raw_html='<a href="https://example.com:99999/bad">bad</a><a href="/good">good</a>',
+            )
+        }
+    )
+    report = await SiteMapper(fetcher).map(
+        SiteMapRequest(seed_url="https://example.com", use_sitemap=False)
+    )
+    assert "https://example.com/good" in [str(item.url) for item in report.urls]

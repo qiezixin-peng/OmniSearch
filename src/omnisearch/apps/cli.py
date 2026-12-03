@@ -110,22 +110,12 @@ async def execute(args: argparse.Namespace) -> None:
             if args.output:
                 save_report(report, args.output)
             _print(report.model_dump(mode="json"))
-        elif args.command == "extract":
-            schema = json.loads(args.schema_file.read_text(encoding="utf-8"))
-            result = await runtime.structured_extractor.extract(
-                StructuredExtractRequest(
-                    schema_definition=schema,
-                    prompt=args.prompt,
-                    urls=args.url or [],
-                    document_ids=[UUID(item) for item in (args.document_id or [])],
-                    research_id=UUID(args.research_id) if args.research_id else None,
-                    use_model=not args.no_model,
-                    strict_validation=args.strict,
-                )
-            )
-            _print(result.model_dump(mode="json"))
     finally:
-        runtime.close()
+        aclose = getattr(runtime, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        else:
+            runtime.close()
 
 
 def parser() -> argparse.ArgumentParser:

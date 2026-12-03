@@ -118,3 +118,39 @@ async def test_cli_init_command_runs_without_building_runtime(
     out = json.loads(capsys.readouterr().out)
     assert out["clients"][0]["client"] == "cursor"
     assert out["clients"][0]["status"] == "would_create"
+
+
+def test_toml_upsert_preserves_array_of_tables_quoted_headers_and_unicode(tmp_path: Path) -> None:
+    home = tmp_path / "unicode_home"
+    codex_dir = home / ".codex"
+    codex_dir.mkdir(parents=True)
+    codex_cfg = codex_dir / "config.toml"
+    codex_cfg.write_text(
+        'model = "gpt-5"\n\n'
+        '[mcp_servers."omnisearch"] # quoted section\n'
+        'command = "old"\n\n'
+        "[[projects]]\n"
+        'path = "D:/work/repo-a"\n'
+        "[[projects]]\n"
+        'path = "D:/work/repo-b"\n',
+        encoding="utf-8",
+    )
+
+    unicode_cmd = "D:\\三喜\\Agent项目\\OmniSearch\\.venv\\Scripts\\omnisearch-mcp.exe"
+    init_mcp_clients(
+        clients=["codex"],
+        mcp_command=unicode_cmd,
+        home_dir=home,
+        appdata_dir=tmp_path / "appdata",
+        platform_name="win32",
+    )
+
+    raw = codex_cfg.read_text(encoding="utf-8")
+    assert "三喜" in raw
+    assert "\\u4e09" not in raw.lower()
+    parsed = tomllib.loads(raw)
+    assert parsed["mcp_servers"]["omnisearch"]["command"] == unicode_cmd
+    assert parsed["projects"] == [
+        {"path": "D:/work/repo-a"},
+        {"path": "D:/work/repo-b"},
+    ]

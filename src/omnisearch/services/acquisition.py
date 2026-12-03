@@ -326,9 +326,14 @@ class DocumentAcquisitionService:
         content: bytes,
         url: str = "",
     ) -> str | None:
-        from omnisearch.extractors.office import detect_office_format
+        from defusedxml import DefusedXmlException
 
-        return detect_office_format(content_type, content, url)
+        from omnisearch.extractors.office import OfficeSecurityError, detect_office_format
+
+        try:
+            return detect_office_format(content_type, content, url)
+        except (OfficeSecurityError, DefusedXmlException) as error:
+            raise FetchPolicyError(f"blocked unsafe OOXML document: {error}") from error
 
     @staticmethod
     def _acquired_pdf(command, fetched, attempts: list[str]) -> AcquiredDocument:
@@ -350,7 +355,14 @@ class DocumentAcquisitionService:
         office_fmt: str,
         attempts: list[str],
     ) -> AcquiredDocument:
-        text, pages, metadata = extract_office(fetched.raw_bytes, fmt=office_fmt)
+        from defusedxml import DefusedXmlException
+
+        from omnisearch.extractors.office import OfficeSecurityError
+
+        try:
+            text, pages, metadata = extract_office(fetched.raw_bytes, fmt=office_fmt)
+        except (OfficeSecurityError, DefusedXmlException) as error:
+            raise FetchPolicyError(f"blocked unsafe OOXML document: {error}") from error
         return AcquiredDocument(
             url=command.url,
             final_url=fetched.final_url,

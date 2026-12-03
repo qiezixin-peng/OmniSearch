@@ -219,4 +219,7 @@ def test_api_interact_page_and_close_session(tmp_path, monkeypatch) -> None:
         closed = client.delete("/v1/interact-page/sess-1")
         assert closed.status_code == 200
         assert closed.json() == {"session_id": "sess-1", "closed": True}
+
+        unsafe_map = client.post("/v1/map-site", json={"seed_url": "http://127.0.0.1:8000"})
+        assert unsafe_map.status_code == 422
     get_settings.cache_clear()

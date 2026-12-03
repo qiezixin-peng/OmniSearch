@@ -18,6 +18,7 @@ _EXCLUDED_NAMESPACES = frozenset(
         "wikipedia",
     }
 )
+_EXCLUDED_ACTIONS = frozenset({"edit", "history", "raw"})
 _MEDIAWIKI_HEADING_RE = re.compile(r"^(={2,6})\s*(.+?)\s*\1\s*$", re.MULTILINE)
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
@@ -33,7 +34,11 @@ def parse_wikipedia_url(url: str) -> tuple[str, str] | None:
     if not parts.path.startswith("/wiki/"):
         return None
     params = parse_qs(parts.query, keep_blank_values=True)
-    if "diff" in params or any(v.lower() == "edit" for v in params.get("action", [])):
+    if (
+        "diff" in params
+        or "oldid" in params
+        or any(v.lower() in _EXCLUDED_ACTIONS for v in params.get("action", []))
+    ):
         return None
     raw_title = parts.path[len("/wiki/") :]
     if not raw_title:
@@ -70,7 +75,8 @@ def _convert_mediawiki_headings(text: str) -> str:
 
 def parse_wikipedia_api_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Convert a MediaWiki formatversion=2 query payload into Markdown and metadata."""
-    pages = payload.get("query", {}).get("pages")
+    query = payload.get("query") if isinstance(payload, dict) else None
+    pages = query.get("pages") if isinstance(query, dict) else None
     if not isinstance(pages, list) or not pages:
         raise ValueError("Wikipedia API payload contains no pages")
     page = pages[0]

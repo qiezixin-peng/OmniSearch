@@ -4,7 +4,7 @@ import httpx
 
 from omnisearch.extractors.office import (
     OFFICE_CONTENT_TYPES,
-    detect_office_format,
+    has_ooxml_marker,
     looks_like_office_url,
 )
 from omnisearch.fetchers.base import ContentFetcher, FetchPolicyError
@@ -53,7 +53,7 @@ class SafeHttpFetcher(ContentFetcher):
         if content.startswith(b"PK\x03\x04"):
             if any(looks_like_office_url(u) for u in urls):
                 return True
-            if detect_office_format(content_type, content) is not None:
+            if has_ooxml_marker(content):
                 return True
         return False
 

@@ -17,6 +17,9 @@ def test_parse_wikipedia_url_filters_namespaces_and_edit_links() -> None:
     assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Special:Search") is None
     assert parse_wikipedia_url("https://en.wikipedia.org/wiki/File:Logo.png") is None
     assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Python?action=edit") is None
+    assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Python?action=history") is None
+    assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Python?action=raw") is None
+    assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Python?oldid=987654") is None
     assert parse_wikipedia_url("https://en.wikipedia.org/wiki/Python?diff=123") is None
     assert parse_wikipedia_url("https://example.com/wiki/Python") is None
 
@@ -54,3 +57,5 @@ def test_build_wikipedia_api_url_and_parse_payload() -> None:
 
     with pytest.raises(ValueError, match="not found"):
         parse_wikipedia_api_payload({"query": {"pages": [{"missing": True}]}})
+    with pytest.raises(ValueError, match="no pages"):
+        parse_wikipedia_api_payload({"query": None})

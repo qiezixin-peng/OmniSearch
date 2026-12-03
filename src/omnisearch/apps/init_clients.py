@@ -16,7 +16,29 @@ SUPPORTED_CLIENTS = (
     "gemini_cli",
     "codex",
 )
-_TOML_HEADER_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+def _parse_toml_section_header(line: str) -> tuple[bool, list[str] | None]:
+    """Identify TOML [table] and [[array]] headers and extract table key paths."""
+    stripped = line.strip()
+    if not stripped.startswith("["):
+        return False, None
+    try:
+        parsed = tomllib.loads(stripped)
+    except tomllib.TOMLDecodeError:
+        return False, None
+    path: list[str] = []
+    node: Any = parsed
+    while isinstance(node, dict) and len(node) == 1:
+        key, value = next(iter(node.items()))
+        path.append(key)
+        if isinstance(value, dict):
+            if not value:
+                return True, path
+            node = value
+            continue
+        if isinstance(value, list) and len(value) == 1 and value == [{}]:
+            return True, None
+        return False, None
+    return False, None
 
 
 @dataclass(frozen=True)
@@ -143,19 +165,19 @@ def _upsert_toml_config(
     section_key = (
         server_name
         if re.fullmatch(r"[A-Za-z0-9_-]+", server_name)
-        else json.dumps(server_name)
+        else json.dumps(server_name, ensure_ascii=False)
     )
     target_header = f"mcp_servers.{section_key}"
     if transport == "stdio":
         section_lines = [
             f"[{target_header}]",
-            f"command = {json.dumps(command)}",
+            f"command = {json.dumps(command, ensure_ascii=False)}",
             'args = ["--transport", "stdio"]',
         ]
     else:
         section_lines = [
             f"[{target_header}]",
-            f"url = {json.dumps(http_url)}",
+            f"url = {json.dumps(http_url, ensure_ascii=False)}",
         ]
 
     lines = (raw_text or "").splitlines()
@@ -163,13 +185,15 @@ def _upsert_toml_config(
     idx = 0
     replaced = False
     while idx < len(lines):
-        match = _TOML_HEADER_RE.match(lines[idx])
-        if match and match.group(1).strip() == target_header:
+        is_header, key_path = _parse_toml_section_header(lines[idx])
+        if is_header and key_path == ["mcp_servers", server_name]:
             replaced = True
             out.extend(section_lines)
             idx += 1
-            while idx < len(lines) and not _TOML_HEADER_RE.match(lines[idx]):
+            while idx < len(lines) and not _parse_toml_section_header(lines[idx])[0]:
                 idx += 1
+            if idx < len(lines) and out and out[-1].strip():
+                out.append("")
             continue
         out.append(lines[idx])
         idx += 1

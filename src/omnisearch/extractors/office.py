@@ -1,4 +1,3 @@
-import posixpath
 import re
 import zipfile
 from io import BytesIO
@@ -6,7 +5,32 @@ from typing import Any
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import Element
 
-from defusedxml import ElementTree as ET
+from omnisearch.extractors.office_zip import (
+    MAX_ARCHIVE_MEMBERS,
+    MAX_MEMBER_BYTES,
+    MAX_UNCOMPRESSED_BYTES,
+    ZIP_MAGIC,
+    OfficeSecurityError,
+    ReadBudget,
+    has_ooxml_marker,
+    local_name,
+    read_core_properties,
+    read_xml_member,
+    render_markdown_table,
+    resolve_slide_notes_path,
+    resolve_xlsx_sheets,
+    validate_zip_limits,
+)
+
+__all__ = [
+    "OFFICE_CONTENT_TYPES",
+    "OFFICE_EXTENSIONS",
+    "OfficeSecurityError",
+    "detect_office_format",
+    "extract_office",
+    "has_ooxml_marker",
+    "looks_like_office_url",
+]
 
 OFFICE_CONTENT_TYPES: dict[str, str] = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
@@ -19,33 +43,21 @@ OFFICE_EXTENSIONS: dict[str, str] = {
     ".pptx": "pptx",
 }
 
-_ZIP_MAGIC = b"PK\x03\x04"
-_MAX_ARCHIVE_MEMBERS = 500
-_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+_MAX_ARCHIVE_MEMBERS = MAX_ARCHIVE_MEMBERS
+_MAX_UNCOMPRESSED_BYTES = MAX_UNCOMPRESSED_BYTES
+_MAX_MEMBER_BYTES = MAX_MEMBER_BYTES
+_MAX_XLSX_SHEETS = 50
 _MAX_XLSX_ROWS_PER_SHEET = 500
+_MAX_XLSX_COLS_PER_SHEET = 200
+_MAX_XLSX_COL_LETTERS = 3
+_MAX_PPTX_SLIDES = 200
 _CELL_COL_RE = re.compile(r"^([A-Za-z]+)")
 _SLIDE_INDEX_RE = re.compile(r"ppt/slides/slide(\d+)\.xml$")
 _HEADING_STYLE_RE = re.compile(r"^heading\s*([1-6])$", re.IGNORECASE)
 
 
 def _local_name(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1]
-
-
-def _validate_zip_limits(zf: zipfile.ZipFile) -> None:
-    infos = zf.infolist()
-    if len(infos) > _MAX_ARCHIVE_MEMBERS:
-        raise ValueError("OOXML archive exceeds maximum allowed member count")
-    total_size = sum(max(0, info.file_size) for info in infos)
-    if total_size > _MAX_UNCOMPRESSED_BYTES:
-        raise ValueError("OOXML archive exceeds maximum uncompressed size limit")
-
-
-def _read_xml(zf: zipfile.ZipFile, member: str) -> Element | None:
-    if member not in zf.namelist():
-        return None
-    raw = zf.read(member)
-    return ET.fromstring(raw)
+    return local_name(tag)
 
 
 def detect_office_format(
@@ -54,11 +66,16 @@ def detect_office_format(
     url: str = "",
 ) -> str | None:
     """Detect OOXML format from ZIP magic bytes and required OOXML archive members."""
-    if not content.startswith(_ZIP_MAGIC):
+    if not content.startswith(ZIP_MAGIC):
         return None
     try:
         with zipfile.ZipFile(BytesIO(content)) as zf:
-            _validate_zip_limits(zf)
+            validate_zip_limits(
+                zf,
+                max_members=_MAX_ARCHIVE_MEMBERS,
+                max_total_bytes=_MAX_UNCOMPRESSED_BYTES,
+                max_member_bytes=_MAX_MEMBER_BYTES,
+            )
             names = set(zf.namelist())
     except zipfile.BadZipFile:
         return None
@@ -76,39 +93,7 @@ def looks_like_office_url(url: str) -> bool:
     return any(path.endswith(ext) for ext in OFFICE_EXTENSIONS)
 
 
-def _escape_md_cell(value: str) -> str:
-    return " ".join(value.replace("|", "\\|").split())
-
-
-def _render_markdown_table(rows: list[list[str]]) -> str:
-    if not rows:
-        return ""
-    width = max(len(row) for row in rows)
-    if width == 0:
-        return ""
-    padded = [row + [""] * (width - len(row)) for row in rows]
-    header = "| " + " | ".join(_escape_md_cell(cell) for cell in padded[0]) + " |"
-    separator = "| " + " | ".join("---" for _ in range(width)) + " |"
-    body = [
-        "| " + " | ".join(_escape_md_cell(cell) for cell in row) + " |"
-        for row in padded[1:]
-    ]
-    return "\n".join([header, separator, *body])
-
-
-def _read_core_properties(zf: zipfile.ZipFile) -> dict[str, str]:
-    core = _read_xml(zf, "docProps/core.xml")
-    if core is None:
-        return {}
-    meta: dict[str, str] = {}
-    for elem in core.iter():
-        name = _local_name(elem.tag)
-        text = (elem.text or "").strip()
-        if name == "title" and text:
-            meta["title"] = text
-        elif name == "creator" and text:
-            meta["creator"] = text
-    return meta
+# Table rendering and core metadata helpers live in office_zip to keep modules concise.
 
 
 def _extract_docx_paragraph(paragraph: Element) -> str:
@@ -156,11 +141,14 @@ def _extract_docx_table(table: Element) -> str:
             cells.append(" ".join(line for line in cell_lines if line))
         if cells:
             rows.append(cells)
-    return _render_markdown_table(rows)
+    return render_markdown_table(rows)
 
 
-def _extract_docx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
-    root = _read_xml(zf, "word/document.xml")
+def _extract_docx(
+    zf: zipfile.ZipFile,
+    budget: ReadBudget,
+) -> tuple[str, list[str], dict[str, Any]]:
+    root = read_xml_member(zf, "word/document.xml", budget)
     if root is None:
         raise ValueError("DOCX archive is missing word/document.xml")
     blocks: list[str] = []
@@ -180,7 +168,7 @@ def _extract_docx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
     metadata: dict[str, Any] = {
         "format": "docx",
         "section_count": len(blocks),
-        **_read_core_properties(zf),
+        **read_core_properties(zf, budget),
     }
     return text, pages, metadata
 
@@ -192,8 +180,8 @@ def _col_letters_to_index(col: str) -> int:
     return max(0, index - 1)
 
 
-def _read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
-    root = _read_xml(zf, "xl/sharedStrings.xml")
+def _read_shared_strings(zf: zipfile.ZipFile, budget: ReadBudget) -> list[str]:
+    root = read_xml_member(zf, "xl/sharedStrings.xml", budget)
     if root is None:
         return []
     strings: list[str] = []
@@ -209,44 +197,7 @@ def _read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
     return strings
 
 
-def _resolve_xlsx_sheets(zf: zipfile.ZipFile) -> list[tuple[str, str]]:
-    workbook = _read_xml(zf, "xl/workbook.xml")
-    if workbook is None:
-        raise ValueError("XLSX archive is missing xl/workbook.xml")
-    rel_map: dict[str, str] = {}
-    rels = _read_xml(zf, "xl/_rels/workbook.xml.rels")
-    if rels is not None:
-        for rel in rels:
-            if _local_name(rel.tag) != "Relationship":
-                continue
-            rid = rel.attrib.get("Id")
-            target = rel.attrib.get("Target")
-            if rid and target:
-                normalized = target.lstrip("/")
-                if not normalized.startswith("xl/"):
-                    normalized = posixpath.normpath(posixpath.join("xl", normalized))
-                rel_map[rid] = normalized
-
-    sheets: list[tuple[str, str]] = []
-    for elem in workbook.iter():
-        if _local_name(elem.tag) != "sheet":
-            continue
-        name = elem.attrib.get("name") or f"Sheet{len(sheets) + 1}"
-        rid = None
-        for attr_key, attr_val in elem.attrib.items():
-            if _local_name(attr_key) == "id":
-                rid = attr_val
-                break
-        if rid and rid in rel_map:
-            sheets.append((name, rel_map[rid]))
-    if not sheets:
-        sheet_paths = sorted(
-            name
-            for name in zf.namelist()
-            if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
-        )
-        sheets = [(f"Sheet{i + 1}", path) for i, path in enumerate(sheet_paths)]
-    return sheets
+# Sheet and note relationship resolution lives in office_zip.py.
 
 
 def _extract_xlsx_cell_value(cell: Element, shared_strings: list[str]) -> str:
@@ -271,14 +222,17 @@ def _extract_xlsx_cell_value(cell: Element, shared_strings: list[str]) -> str:
     return raw
 
 
-def _extract_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
-    shared_strings = _read_shared_strings(zf)
-    sheets = _resolve_xlsx_sheets(zf)
+def _extract_xlsx(
+    zf: zipfile.ZipFile,
+    budget: ReadBudget,
+) -> tuple[str, list[str], dict[str, Any]]:
+    shared_strings = _read_shared_strings(zf, budget)
+    sheets, sheets_truncated = resolve_xlsx_sheets(zf, budget, max_sheets=_MAX_XLSX_SHEETS)
     pages: list[str] = []
-    truncated = False
+    truncated = sheets_truncated
 
     for name, path in sheets:
-        sheet_root = _read_xml(zf, path)
+        sheet_root = read_xml_member(zf, path, budget)
         if sheet_root is None:
             continue
         sheet_data = next(
@@ -299,7 +253,17 @@ def _extract_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
                     continue
                 ref = cell.attrib.get("r", "")
                 matched = _CELL_COL_RE.match(ref)
-                col_idx = _col_letters_to_index(matched.group(1)) if matched else next_col
+                if matched:
+                    letters = matched.group(1)
+                    if len(letters) > _MAX_XLSX_COL_LETTERS:
+                        truncated = True
+                        continue
+                    col_idx = _col_letters_to_index(letters)
+                else:
+                    col_idx = next_col
+                if col_idx >= _MAX_XLSX_COLS_PER_SHEET:
+                    truncated = True
+                    continue
                 next_col = col_idx + 1
                 row_cells[col_idx] = _extract_xlsx_cell_value(cell, shared_strings)
             if not row_cells:
@@ -312,7 +276,7 @@ def _extract_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
         if not rows:
             continue
         normalized_rows = [row + [""] * (max_cols - len(row)) for row in rows]
-        table_md = _render_markdown_table(normalized_rows)
+        table_md = render_markdown_table(normalized_rows)
         if table_md:
             pages.append(f"## Sheet: {name}\n\n{table_md}")
 
@@ -321,7 +285,7 @@ def _extract_xlsx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
         "format": "xlsx",
         "section_count": len(pages),
         "truncated": truncated,
-        **_read_core_properties(zf),
+        **read_core_properties(zf, budget),
     }
     return text, pages, metadata
 
@@ -342,45 +306,29 @@ def _extract_a_paragraphs(root: Element) -> list[str]:
     return lines
 
 
-def _resolve_slide_notes_path(zf: zipfile.ZipFile, slide_number: str) -> str | None:
-    rels_path = f"ppt/slides/_rels/slide{slide_number}.xml.rels"
-    rels = _read_xml(zf, rels_path)
-    if rels is not None:
-        for rel in rels:
-            if _local_name(rel.tag) != "Relationship":
-                continue
-            rel_type = rel.attrib.get("Type", "")
-            target = rel.attrib.get("Target", "")
-            if rel_type.endswith("/notesSlide") and target:
-                normalized = target.lstrip("/")
-                if not normalized.startswith("ppt/"):
-                    normalized = posixpath.normpath(
-                        posixpath.join("ppt/slides", normalized)
-                    )
-                if normalized in zf.namelist():
-                    return normalized
-    fallback = f"ppt/notesSlides/notesSlide{slide_number}.xml"
-    return fallback if fallback in zf.namelist() else None
-
-
-def _extract_pptx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
+def _extract_pptx(
+    zf: zipfile.ZipFile,
+    budget: ReadBudget,
+) -> tuple[str, list[str], dict[str, Any]]:
     slide_entries: list[tuple[int, str, str]] = []
     for name in zf.namelist():
         matched = _SLIDE_INDEX_RE.match(name)
         if matched:
             slide_entries.append((int(matched.group(1)), matched.group(1), name))
     slide_entries.sort(key=lambda item: item[0])
+    truncated = len(slide_entries) > _MAX_PPTX_SLIDES
+    slide_entries = slide_entries[:_MAX_PPTX_SLIDES]
 
     pages: list[str] = []
     for slide_num, slide_str, slide_path in slide_entries:
-        slide_root = _read_xml(zf, slide_path)
+        slide_root = read_xml_member(zf, slide_path, budget)
         if slide_root is None:
             continue
         body_lines = _extract_a_paragraphs(slide_root)
         notes_lines: list[str] = []
-        notes_path = _resolve_slide_notes_path(zf, slide_str)
+        notes_path = resolve_slide_notes_path(zf, slide_str, budget)
         if notes_path:
-            notes_root = _read_xml(zf, notes_path)
+            notes_root = read_xml_member(zf, notes_path, budget)
             if notes_root is not None:
                 notes_lines = _extract_a_paragraphs(notes_root)
         parts = [f"## Slide {slide_num}"]
@@ -395,7 +343,8 @@ def _extract_pptx(zf: zipfile.ZipFile) -> tuple[str, list[str], dict[str, Any]]:
     metadata: dict[str, Any] = {
         "format": "pptx",
         "section_count": len(pages),
-        **_read_core_properties(zf),
+        "truncated": truncated,
+        **read_core_properties(zf, budget),
     }
     return text, pages, metadata
 
@@ -408,13 +357,22 @@ def extract_office(
     detected = fmt or detect_office_format(None, content)
     if detected not in {"docx", "xlsx", "pptx"}:
         raise ValueError("content is not a supported OOXML document")
+    budget = ReadBudget(
+        max_total_bytes=_MAX_UNCOMPRESSED_BYTES,
+        max_member_bytes=_MAX_MEMBER_BYTES,
+    )
     try:
         with zipfile.ZipFile(BytesIO(content)) as zf:
-            _validate_zip_limits(zf)
+            validate_zip_limits(
+                zf,
+                max_members=_MAX_ARCHIVE_MEMBERS,
+                max_total_bytes=_MAX_UNCOMPRESSED_BYTES,
+                max_member_bytes=_MAX_MEMBER_BYTES,
+            )
             if detected == "docx":
-                return _extract_docx(zf)
+                return _extract_docx(zf, budget)
             if detected == "xlsx":
-                return _extract_xlsx(zf)
-            return _extract_pptx(zf)
+                return _extract_xlsx(zf, budget)
+            return _extract_pptx(zf, budget)
     except zipfile.BadZipFile as error:
         raise ValueError("invalid OOXML ZIP archive") from error

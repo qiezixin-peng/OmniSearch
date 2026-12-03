@@ -289,3 +289,81 @@ async def test_tier5_firecrawl_fallback_runs_only_when_configured_and_local_fail
     assert "Clean Firecrawl Result" in doc.text
     assert doc.metadata["links"] == ["https://example.com/next"]
     assert len(doc.metadata["attempts"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import zipfile
+    from io import BytesIO
+
+    import httpx
+
+    from omnisearch.fetchers import FirecrawlFetcher, SafeHttpFetcher
+
+    async def allow_url(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", allow_url)
+
+    def _zip(entries: dict[str, str]) -> bytes:
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for k, v in entries.items():
+                zf.writestr(k, v)
+        return buf.getvalue()
+
+    xxe_bytes = _zip(
+        {
+            "word/document.xml": (
+                '<?xml version="1.0"?>'
+                '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+                "<w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>"
+            )
+        }
+    )
+    bomb_entries = {f"word/f{i}.txt": "x" for i in range(505)}
+    bomb_entries["word/document.xml"] = "<w:document/>"
+    bomb_bytes = _zip(bomb_entries)
+    plain_zip_bytes = _zip({f"file_{i}.txt": "x" for i in range(505)})
+
+    browser_guard = FakeFetcher(error=AssertionError("browser must never run"))
+    ego_guard = FakeFetcher(error=AssertionError("ego must never run"))
+    firecrawl_guard = FirecrawlFetcher(base_url="http://127.0.0.1:3002")
+
+    for payload in (xxe_bytes, bomb_bytes):
+        http = FakeFetcher(
+            result=FetchedDocument(
+                url="https://example.com/payload",
+                final_url="https://example.com/payload",
+                mode=FetchMode.HTTP,
+                status_code=200,
+                content_type="application/zip",
+                markdown="",
+                raw_bytes=payload,
+            )
+        )
+        service = DocumentAcquisitionService(
+            http,
+            browser_guard,
+            ego_guard,
+            tmp_path,
+            firecrawl_fetcher=firecrawl_guard,
+        )
+        with pytest.raises(FetchPolicyError, match="blocked unsafe OOXML"):
+            await service.fetch(AcquisitionRequest(url="https://example.com/payload"))
+
+    def zip_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/zip"},
+            content=plain_zip_bytes,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(zip_handler)) as client:
+        monkeypatch.setattr("omnisearch.fetchers.http.validate_public_url", allow_url)
+        fetched = await SafeHttpFetcher(client=client).fetch(
+            FetchRequest(url="https://example.com/archive.zip", mode=FetchMode.HTTP)
+        )
+        assert fetched.raw_bytes is None

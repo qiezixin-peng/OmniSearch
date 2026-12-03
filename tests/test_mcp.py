@@ -442,3 +442,24 @@ async def test_mcp_interact_page_and_close_session(tmp_path, monkeypatch) -> Non
         server._runtime = None
         engine.close()
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_serve_calls_runtime_aclose_on_shutdown(monkeypatch) -> None:
+    import argparse
+
+    closed = 0
+
+    class _FakeRuntime:
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    async def fake_stdio() -> None:
+        return None
+
+    monkeypatch.setattr(server, "_runtime", _FakeRuntime())
+    monkeypatch.setattr(server.mcp, "run_stdio_async", fake_stdio)
+    await server._serve_mcp(argparse.Namespace(transport="stdio", host="127.0.0.1", port=8010))
+    assert closed == 1
+    assert server._runtime is None

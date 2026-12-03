@@ -128,3 +128,82 @@ async def test_firecrawl_raises_unavailable_on_http_error(monkeypatch) -> None:
             FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
         )
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_self_hosted_filters_links_checks_meta_url_and_wraps_errors(
+    monkeypatch,
+) -> None:
+    async def check_url(url: str) -> None:
+        host = (urlsplit(url).hostname or "").lower()
+        if host in {"127.0.0.1", "firecrawl.internal"} and ":3002" not in url:
+            raise UnsafeUrlError("private address")
+        if url.startswith("javascript:"):
+            raise UnsafeUrlError("invalid scheme")
+
+    monkeypatch.setattr("omnisearch.fetchers.firecrawl.validate_public_url", check_url)
+
+    mode = "filter_links"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"ok": True})
+        if mode == "unsafe_meta_url":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "markdown": "secret",
+                        "metadata": {"url": "http://127.0.0.1:8000/admin"},
+                    },
+                },
+            )
+        if mode == "bad_json":
+            return httpx.Response(200, content=b"not-json")
+        if mode == "network_error":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Clean body.",
+                    "links": [
+                        "https://example.com/docs",
+                        "http://127.0.0.1:8000/internal",
+                        "javascript:alert(1)",
+                    ],
+                    "metadata": {"sourceURL": "https://example.com/docs"},
+                },
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    self_hosted = FirecrawlFetcher(base_url="http://firecrawl.internal:3002", client=client)
+    assert self_hosted.target_kind == "self_hosted"
+    assert await self_hosted.healthcheck() is True
+
+    doc = await self_hosted.fetch(
+        FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
+    )
+    assert doc.metadata["links"] == ["https://example.com/docs"]
+
+    mode = "unsafe_meta_url"
+    with pytest.raises(UnsafeUrlError):
+        await self_hosted.fetch(
+            FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
+        )
+
+    mode = "bad_json"
+    with pytest.raises(FirecrawlUnavailable, match="invalid JSON"):
+        await self_hosted.fetch(
+            FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
+        )
+
+    mode = "network_error"
+    with pytest.raises(FirecrawlUnavailable, match="request error"):
+        await self_hosted.fetch(
+            FetchRequest(url="https://example.com", mode=FetchMode.FIRECRAWL)
+        )
+    await client.aclose()

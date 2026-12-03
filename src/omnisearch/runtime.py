@@ -99,6 +99,7 @@ class OmniRuntime:
             active.update(self._patchright.active_profile_dirs())
         if self._scrapling is not None:
             active.update(self._scrapling.active_profile_dirs())
+        active.update(self.interactor.active_profile_dirs())
         return active
 
     def runtime_diagnostics(self) -> dict[str, Any]:

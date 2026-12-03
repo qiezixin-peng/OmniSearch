@@ -8,6 +8,7 @@ from omnisearch.fetchers.models import FetchedDocument, FetchMode, FetchRequest
 from omnisearch.security import UnsafeUrlError, validate_public_url
 
 _DEFAULT_CLOUD_URL = "https://api.firecrawl.dev"
+_CLOUD_HOST = "api.firecrawl.dev"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -49,7 +50,11 @@ class FirecrawlFetcher(ContentFetcher):
         if url is None:
             return None
         host = (urlsplit(url).hostname or "").lower()
-        return "local" if host in _LOOPBACK_HOSTS else "cloud"
+        if host in _LOOPBACK_HOSTS:
+            return "local"
+        if self._raw_base_url and host != _CLOUD_HOST:
+            return "self_hosted"
+        return "cloud"
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -66,19 +71,25 @@ class FirecrawlFetcher(ContentFetcher):
         if not self.is_configured or self.base_url is None:
             raise FirecrawlUnavailable("Firecrawl adapter is not configured")
         endpoint = f"{self.base_url}{path}"
-        if self._client is not None:
-            response = await self._client.post(
-                endpoint,
-                headers=self._headers(),
-                json=payload,
-                timeout=timeout_seconds,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=timeout_seconds, trust_env=False) as client:
-                response = await client.post(endpoint, headers=self._headers(), json=payload)
+        try:
+            if self._client is not None:
+                response = await self._client.post(
+                    endpoint,
+                    headers=self._headers(),
+                    json=payload,
+                    timeout=timeout_seconds,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout_seconds, trust_env=False) as client:
+                    response = await client.post(endpoint, headers=self._headers(), json=payload)
+        except httpx.HTTPError as error:
+            raise FirecrawlUnavailable(f"Firecrawl request error: {error}") from error
         if response.status_code >= 400:
             raise FirecrawlUnavailable(f"Firecrawl returned HTTP {response.status_code}")
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise FirecrawlUnavailable("Firecrawl returned invalid JSON payload") from error
         if not isinstance(data, dict):
             raise FirecrawlUnavailable("Firecrawl returned non-object JSON payload")
         if data.get("success") is False:
@@ -108,14 +119,35 @@ class FirecrawlFetcher(ContentFetcher):
             raise FirecrawlUnavailable("Firecrawl scrape response missing data object")
 
         meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        final_url = str(meta.get("sourceURL") or request.url)
+        for key in ("sourceURL", "url"):
+            candidate_meta_url = meta.get(key)
+            if isinstance(candidate_meta_url, str) and candidate_meta_url.strip():
+                await validate_public_url(candidate_meta_url.strip())
+        meta_url = meta.get("url")
+        source_url = meta.get("sourceURL")
+        final_url = str(
+            (meta_url if isinstance(meta_url, str) and meta_url.strip() else None)
+            or (source_url if isinstance(source_url, str) and source_url.strip() else None)
+            or request.url
+        ).strip()
         await validate_public_url(final_url)
 
         markdown = str(data.get("markdown") or "").strip()
         raw_html = data.get("html") if isinstance(data.get("html"), str) else None
-        raw_links = [
-            str(item) for item in (data.get("links") or []) if isinstance(item, str)
-        ]
+        raw_links: list[str] = []
+        seen_links: set[str] = set()
+        for item in data.get("links") or []:
+            if not isinstance(item, str):
+                continue
+            candidate = item.strip()
+            if not candidate or candidate in seen_links:
+                continue
+            try:
+                await validate_public_url(candidate)
+            except UnsafeUrlError:
+                continue
+            seen_links.add(candidate)
+            raw_links.append(candidate)
         status_code = int(meta.get("statusCode") or 200)
         return FetchedDocument(
             url=request.url,

@@ -158,3 +158,258 @@ def test_action_validation_rejects_incomplete_actions() -> None:
         PageAction(type="fill", selector="#q")
     with pytest.raises(ValueError, match="requires key value"):
         PageAction(type="press")
+
+
+def test_session_id_rejects_path_traversal() -> None:
+    from pydantic import ValidationError
+
+    from omnisearch.services.interact_backends import resolve_interact_profile_dir
+
+    for bad_id in ("../../../dir", "D:/foo/bar", "a/b", "a..b"):
+        with pytest.raises(ValidationError):
+            PageInteractRequest(url="https://example.com", session_id=bad_id)
+        with pytest.raises(ValueError):
+            resolve_interact_profile_dir(Path("/tmp/profiles"), bad_id)
+
+
+@pytest.mark.asyncio
+async def test_patchright_session_route_ssrf_eviction_handoff_and_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from omnisearch.services import interact as interact_mod
+
+    async def check_url(url: str) -> None:
+        host = (urlsplit(url).hostname or "").lower()
+        if host in {"127.0.0.1", "169.254.169.254"}:
+            raise UnsafeUrlError(f"private address: {host}")
+
+    monkeypatch.setattr("omnisearch.services.interact.validate_public_url", check_url)
+    database, docs = _setup_interact_db(tmp_path)
+
+    class _FakeRequest:
+        def __init__(self, url: str, *, is_nav: bool = True, resource_type: str = "document"):
+            self.url = url
+            self._is_nav = is_nav
+            self.resource_type = resource_type
+
+        def is_navigation_request(self) -> bool:
+            return self._is_nav
+
+    class _FakeRoute:
+        def __init__(self, req: _FakeRequest) -> None:
+            self.request = req
+            self.aborted = False
+            self.continued = False
+
+        async def abort(self, _reason: str = "") -> None:
+            self.aborted = True
+
+        async def continue_(self) -> None:
+            self.continued = True
+
+    created_contexts: list[object] = []
+    manager_exits = 0
+    fail_launch = False
+    html_body = "<html><body><p>Normal page body content.</p></body></html>"
+    redirect_to: str | None = None
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+            self.handler = None
+            self.closed = False
+
+        async def route(self, _pattern: str, handler) -> None:
+            self.handler = handler
+
+        async def goto(self, url: str, **_kwargs) -> None:
+            nav_route = _FakeRoute(_FakeRequest(url, is_nav=True))
+            await self.handler(nav_route)
+            if nav_route.aborted:
+                raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+            self.url = url
+            sub_route = _FakeRoute(
+                _FakeRequest(
+                    "http://169.254.169.254/latest/meta-data/",
+                    is_nav=False,
+                    resource_type="xhr",
+                )
+            )
+            await self.handler(sub_route)
+            assert sub_route.aborted is True
+
+        async def click(self, _sel: str, **_kwargs) -> None:
+            if redirect_to:
+                r = _FakeRoute(_FakeRequest(redirect_to, is_nav=True))
+                await self.handler(r)
+                if r.aborted:
+                    raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+                self.url = redirect_to
+
+        async def evaluate(self, script: str, *_args):
+            if "finalUrl" in script:
+                return {
+                    "finalUrl": self.url,
+                    "title": "Portal",
+                    "contentType": "text/html",
+                    "html": html_body,
+                    "text": "Waiting",
+                }
+            return None
+
+    class _FakeContext:
+        def __init__(self, profile: str) -> None:
+            self.profile = profile
+            self.pages = [_FakePage()]
+            self.closed = False
+            created_contexts.append(self)
+
+        async def new_page(self):
+            return self.pages[0]
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeChromium:
+        async def launch_persistent_context(self, profile: str, **_kwargs):
+            if fail_launch:
+                raise RuntimeError("browser crashed on launch")
+            return _FakeContext(profile)
+
+    class _FakePlaywright:
+        def __init__(self) -> None:
+            self.chromium = _FakeChromium()
+
+    class _FakeManager:
+        async def __aenter__(self):
+            return _FakePlaywright()
+
+        async def __aexit__(self, *_args):
+            nonlocal manager_exits
+            manager_exits += 1
+
+    fake_patchright_pkg = ModuleType("patchright")
+    fake_async_api = ModuleType("patchright.async_api")
+    fake_async_api.async_playwright = lambda: _FakeManager()
+    fake_patchright_pkg.async_api = fake_async_api
+    monkeypatch.setitem(sys.modules, "patchright", fake_patchright_pkg)
+    monkeypatch.setitem(sys.modules, "patchright.async_api", fake_async_api)
+
+    async def offline_ego(_args):
+        return 1, "", "ego offline"
+
+    ego = EgoBrowserFetcher(tmp_path / "ego-scripts", runner=offline_ego)
+    service = PageInteractionService(
+        ego,
+        docs,
+        tmp_path / "profiles",
+        max_sessions=1,
+    )
+    try:
+        # 1. max_sessions=1 must NOT self-evict first session and tracks active profile dir
+        res1 = await service.interact(
+            PageInteractRequest(
+                url="https://example.com/start",
+                session_id="sess-1",
+                keep_session=True,
+            )
+        )
+        assert res1.session_id == "sess-1"
+        assert created_contexts[-1].closed is False
+        assert service.active_profile_dirs() == {
+            (tmp_path / "profiles" / "interact" / "sess-1").resolve()
+        }
+
+        # 2. Creating a second session evicts sess-1 cleanly before launch
+        res2 = await service.interact(
+            PageInteractRequest(
+                url="https://example.com/second",
+                session_id="sess-2",
+                keep_session=True,
+            )
+        )
+        assert res2.session_id == "sess-2"
+        assert created_contexts[0].closed is True
+        assert created_contexts[1].closed is False
+
+        # 3. Click redirect SSRF raises UnsafeUrlError and closes context without leaking
+        redirect_to = "http://127.0.0.1:8000/internal"
+        with pytest.raises(UnsafeUrlError):
+            await service.interact(
+                PageInteractRequest(
+                    url="https://example.com/safe",
+                    session_id="sess-ssrf",
+                    actions=[PageAction(type="click", selector="a.bad")],
+                    keep_session=True,
+                )
+            )
+        redirect_to = None
+        assert created_contexts[-1].closed is True
+        assert "sess-ssrf" not in service._sessions
+
+        # 4. keep_session=False with HTML-only turnstile keeps session alive for handoff
+        html_body = (
+            "<html><head><title>Portal</title></head>"
+            '<body><div class="cf-turnstile"></div></body></html>'
+        )
+        handoff_res = await service.interact(
+            PageInteractRequest(
+                url="https://example.com/challenge",
+                session_id="sess-handoff",
+                keep_session=False,
+            )
+        )
+        assert handoff_res.handoff_required is True
+        assert created_contexts[-1].closed is False
+        assert await service.close("sess-handoff") is True
+        assert created_contexts[-1].closed is True
+
+        # 5. Launch failure cleans up manager.__aexit__
+        fail_launch = True
+        before_exits = manager_exits
+        with pytest.raises(RuntimeError, match="crashed"):
+            await interact_mod.run_patchright_session(
+                session_id="sess-fail",
+                existing=None,
+                chrome_profile_root=tmp_path / "profiles",
+                headless=True,
+                patchright_channel="chrome",
+                url="https://example.com",
+                actions=[],
+                timeout_ms=5_000,
+                url_validator=check_url,
+            )
+        assert manager_exits == before_exits + 1
+    finally:
+        await service.aclose()
+        database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ego_run_process_enforces_timeout_and_challenge_finish_guard(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    ego = EgoBrowserFetcher(tmp_path / "ego-scripts")
+    script = ego._render_interact_script(
+        url="https://example.com",
+        actions=[],
+        ego_task_space_id=None,
+        task_name="t",
+        timeout_ms=5_000,
+        keep_session=False,
+        close_session=False,
+        challenge_markers=("cf-turnstile",),
+    )
+    assert "if (!keepForHandoff) { await task.finish({ keep: [] }); }" in script
+    assert "assertPublicPageUrl" in script
+
+    with pytest.raises(EgoBrowserUnavailable, match="timed out"):
+        await ego._run_process(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout_seconds=0.1,
+        )

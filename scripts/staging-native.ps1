@@ -35,9 +35,36 @@ if ($ApiPort -eq 0) {
     }
 }
 
+function Resolve-ProjectAnchoredPath([string]$RawPath) {
+    $Expanded = [Environment]::ExpandEnvironmentVariables($RawPath.Trim())
+    if (-not [IO.Path]::IsPathRooted($Expanded)) {
+        $Expanded = Join-Path $ProjectRoot $Expanded
+    }
+    return [IO.Path]::GetFullPath($Expanded).TrimEnd('\', '/')
+}
+
+function Test-PathInsideRoot([string]$Candidate, [string]$Root) {
+    $NormCandidate = [IO.Path]::GetFullPath($Candidate).TrimEnd('\', '/')
+    $NormRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    if ([string]::Equals($NormCandidate, $NormRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    return $NormCandidate.StartsWith(($NormRoot + "\"), [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-NotProductionPath([string]$Label, [string]$CandidatePath) {
+    if ((Test-PathInsideRoot $CandidatePath $ProductionRoot) -or
+        (Test-PathInsideRoot $CandidatePath $ProductionRuntimeRoot)) {
+        throw "Refusing to run staging supervisor with $Label inside Production path: $CandidatePath"
+    }
+}
+
 $RuntimeRoot = Get-DotEnvValue "OMNISEARCH_RUNTIME_DIR"
 if ([string]::IsNullOrWhiteSpace($RuntimeRoot)) {
-    $RuntimeRoot = Join-Path $ProjectRoot ".runtime"
+    $NormalizedRuntimeRoot = Resolve-ProjectAnchoredPath ".runtime"
+}
+else {
+    $NormalizedRuntimeRoot = Resolve-ProjectAnchoredPath $RuntimeRoot
 }
 
 # Hard isolation guardrails constructed without non-ASCII literals so PowerShell 5.1 handles them identically under any codepage.
@@ -45,24 +72,63 @@ $NormalizedProjectRoot = [IO.Path]::GetFullPath($ProjectRoot).TrimEnd('\', '/')
 $ProductionRoot = [IO.Path]::GetFullPath(
     "D:\" + [char]0x4E09 + [char]0x559C + "\Agent" + [char]0x9879 + [char]0x76EE + "\OmniSearch"
 ).TrimEnd('\', '/')
-if ([string]::Equals($NormalizedProjectRoot, $ProductionRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing to run staging supervisor inside Production repository: $NormalizedProjectRoot"
-}
-
-$ForbiddenPorts = @(8000, 8010, 1200)
-if (($ApiPort -le 0) -or ($McpPort -le 0) -or ($ApiPort -eq $McpPort) -or
-    ($ForbiddenPorts -contains $ApiPort) -or ($ForbiddenPorts -contains $McpPort)) {
-    throw "Refusing invalid or production-reserved ports (ApiPort=$ApiPort, McpPort=$McpPort)."
-}
-
-$NormalizedRuntimeRoot = [IO.Path]::GetFullPath($RuntimeRoot).TrimEnd('\', '/')
 $ProductionRuntimeRoot = [IO.Path]::GetFullPath(
     "D:\" + [char]0x4E09 + [char]0x559C + "\" +
     [char]0x4E34 + [char]0x65F6 + [char]0x6587 + [char]0x4EF6 + "\OmniSearch" +
     [char]0x8FD0 + [char]0x884C
 ).TrimEnd('\', '/')
-if ([string]::Equals($NormalizedRuntimeRoot, $ProductionRuntimeRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing to run staging supervisor with Production runtime directory: $NormalizedRuntimeRoot"
+
+Assert-NotProductionPath "ProjectRoot" $NormalizedProjectRoot
+Assert-NotProductionPath "OMNISEARCH_RUNTIME_DIR" $NormalizedRuntimeRoot
+
+foreach ($PathKey in @("OMNISEARCH_OBJECT_STORE_PATH", "OMNISEARCH_CHROME_USER_DATA_DIR", "OMNISEARCH_EGO_SCRIPT_DIR")) {
+    $PathVal = Get-DotEnvValue $PathKey
+    if (-not [string]::IsNullOrWhiteSpace($PathVal)) {
+        Assert-NotProductionPath $PathKey (Resolve-ProjectAnchoredPath $PathVal)
+    }
+}
+
+$DatabaseUrl = Get-DotEnvValue "OMNISEARCH_DATABASE_URL"
+if (-not [string]::IsNullOrWhiteSpace($DatabaseUrl) -and
+    ($DatabaseUrl -match '^sqlite(?:\+[^:]+)?:///(.+)$')) {
+    $DbRawPath = ($Matches[1] -split '\?', 2)[0]
+    if ($DbRawPath -match '^/([A-Za-z]:[/\\].*)$') {
+        $DbRawPath = $Matches[1]
+    }
+    if (-not [string]::IsNullOrWhiteSpace($DbRawPath) -and ($DbRawPath -ne ":memory:")) {
+        Assert-NotProductionPath "OMNISEARCH_DATABASE_URL" (Resolve-ProjectAnchoredPath ($DbRawPath -replace '/', '\'))
+    }
+}
+
+$ForbiddenPorts = @(8000, 8010, 1200, 17897, 19097)
+if (($ApiPort -le 0) -or ($McpPort -le 0) -or ($ApiPort -eq $McpPort) -or
+    ($ForbiddenPorts -contains $ApiPort) -or ($ForbiddenPorts -contains $McpPort)) {
+    throw "Refusing invalid or production-reserved ports (ApiPort=$ApiPort, McpPort=$McpPort)."
+}
+
+$StickyEnabledRaw = Get-DotEnvValue "OMNISEARCH_STICKY_PROXY_ENABLED"
+$StickyEnabled = [string]::IsNullOrWhiteSpace($StickyEnabledRaw) -or
+    ($StickyEnabledRaw.ToLowerInvariant() -notin @("false", "0", "no", "off"))
+$StickyProxyPortRaw = Get-DotEnvValue "OMNISEARCH_STICKY_PROXY_PORT"
+$StickyCtrlPortRaw = Get-DotEnvValue "OMNISEARCH_STICKY_PROXY_CONTROLLER_PORT"
+if ($StickyEnabled) {
+    if (-not ($StickyProxyPortRaw -match '^\d+$') -or -not ($StickyCtrlPortRaw -match '^\d+$')) {
+        throw "Refusing staging launch without explicit OMNISEARCH_STICKY_PROXY_PORT and OMNISEARCH_STICKY_PROXY_CONTROLLER_PORT."
+    }
+}
+foreach ($StickyPortEntry in @(
+    @{ Name = "OMNISEARCH_STICKY_PROXY_PORT"; Raw = $StickyProxyPortRaw },
+    @{ Name = "OMNISEARCH_STICKY_PROXY_CONTROLLER_PORT"; Raw = $StickyCtrlPortRaw }
+)) {
+    if (-not [string]::IsNullOrWhiteSpace($StickyPortEntry.Raw)) {
+        if (-not ($StickyPortEntry.Raw -match '^\d+$')) {
+            throw "Invalid $($StickyPortEntry.Name): $($StickyPortEntry.Raw)"
+        }
+        $PortInt = [int]$StickyPortEntry.Raw
+        if (($PortInt -le 0) -or ($ForbiddenPorts -contains $PortInt)) {
+            throw "Refusing invalid or production-reserved $($StickyPortEntry.Name)=$PortInt."
+        }
+    }
 }
 
 $ProcessDir = Join-Path $NormalizedRuntimeRoot "processes"
@@ -420,8 +486,16 @@ function Stop-Services {
             $StickyProcess = Get-Process -Id $StickyPid -ErrorAction SilentlyContinue
             if ($null -ne $StickyProcess -and
                 $StickyProcess.ProcessName -in @("verge-mihomo", "omnisearch-mihomo")) {
-                Stop-Process -Id $StickyPid -Force -ErrorAction SilentlyContinue
-                Wait-Process -Id $StickyPid -Timeout 5 -ErrorAction SilentlyContinue
+                $CimProc = Get-CimInstance Win32_Process -Filter "ProcessId = $StickyPid" -ErrorAction SilentlyContinue
+                if ($null -ne $CimProc -and
+                    -not [string]::IsNullOrWhiteSpace($CimProc.CommandLine) -and
+                    $CimProc.CommandLine.IndexOf(
+                        $NormalizedRuntimeRoot,
+                        [StringComparison]::OrdinalIgnoreCase
+                    ) -ge 0) {
+                    Stop-Process -Id $StickyPid -Force -ErrorAction SilentlyContinue
+                    Wait-Process -Id $StickyPid -Timeout 5 -ErrorAction SilentlyContinue
+                }
             }
         }
         finally {

@@ -81,3 +81,35 @@ def test_auto_switches_to_docs_markdown_when_trafilatura_drops_content(monkeypat
     text, metadata = extract_html(html)
     assert metadata["extraction_strategy"] == "docs_markdown"
     assert "durable checkpoints" in text
+
+
+def test_extract_links_skips_bad_ports_and_preserves_ipv6_and_body_article_fallback(
+    monkeypatch,
+) -> None:
+    from omnisearch.extractors.html import extract_links
+
+    links = extract_links(
+        '<a href="https://example.com:bad/x">bad</a>'
+        '<a href="https://example.com:99999/y">oob</a>'
+        '<a href="http://[2001:db8::1]:8080/v1?utm_source=x">v6</a>'
+        '<a href="https://[2001:db8::1]:443/default">v6d</a>',
+        "https://example.com",
+    )
+    assert links == [
+        "http://[2001:db8::1]:8080/v1",
+        "https://[2001:db8::1]/default",
+    ]
+
+    body_only = (
+        "<html><body>"
+        "<div class='promo'>" + ("boilerplate " * 25) + "</div>"
+        "<p>Clean concise article sentence.</p>"
+        "</body></html>"
+    )
+    monkeypatch.setattr(
+        "omnisearch.extractors.html.trafilatura.extract",
+        lambda *a, **kw: "Clean concise article sentence.",
+    )
+    text, meta = extract_html(body_only)
+    assert meta["extraction_strategy"] == "article_trafilatura"
+    assert text == "Clean concise article sentence."
