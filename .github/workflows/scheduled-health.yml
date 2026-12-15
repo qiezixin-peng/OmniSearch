@@ -12,6 +12,7 @@ permissions:
 jobs:
   health-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       status: ${{ steps.checks.outputs.status }}
       summary: ${{ steps.checks.outputs.summary }}

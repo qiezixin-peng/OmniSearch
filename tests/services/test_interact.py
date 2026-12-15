@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -21,6 +22,14 @@ def _setup_interact_db(tmp_path: Path) -> tuple[Database, DocumentRepository]:
     return database, DocumentRepository(database)
 
 
+def _file_uri_to_path(uri: str) -> Path:
+    parsed = urlsplit(uri)
+    if parsed.scheme != "file":
+        raise ValueError(f"Expected file URI, got {uri!r}")
+    raw_path = f"//{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
+    return Path(url2pathname(raw_path))
+
+
 @pytest.mark.asyncio
 async def test_ego_interact_keeps_session_and_closes_cleanly(
     tmp_path: Path, monkeypatch
@@ -34,7 +43,7 @@ async def test_ego_interact_keeps_session_and_closes_cleanly(
 
     async def runner(args):
         script_uri = args[3].removeprefix("await import(").rstrip(")")
-        script_path = Path(json.loads(script_uri).removeprefix("file:///"))
+        script_path = _file_uri_to_path(json.loads(script_uri))
         calls.append(script_path.read_text(encoding="utf-8"))
         marker = EgoBrowserFetcher._result_marker
         payload = {
@@ -655,3 +664,28 @@ async def test_resumed_session_precheck_and_post_backend_store_failure_cleanup(
     finally:
         await service.aclose()
         database.engine.dispose()
+
+
+def test_file_uri_to_path_preserves_posix_root_and_decodes_local_uri(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from urllib.parse import unquote
+
+    local_script = tmp_path / "script with spaces.mjs"
+    local_script.write_text("export default 1;", encoding="utf-8")
+    assert _file_uri_to_path(local_script.as_uri()) == local_script.resolve()
+
+    seen_raw_paths: list[str] = []
+
+    def posix_url2pathname(path: str) -> str:
+        seen_raw_paths.append(path)
+        return unquote(path)
+
+    monkeypatch.setitem(globals(), "url2pathname", posix_url2pathname)
+    posix_uri = "file:///tmp/pytest-of-runner/pytest-0/ego-scripts/interact%201.mjs"
+    parsed = _file_uri_to_path(posix_uri)
+    assert seen_raw_paths == ["/tmp/pytest-of-runner/pytest-0/ego-scripts/interact%201.mjs"]
+    assert parsed.as_posix().endswith("/tmp/pytest-of-runner/pytest-0/ego-scripts/interact 1.mjs")
+
+    with pytest.raises(ValueError, match="Expected file URI"):
+        _file_uri_to_path("https://example.com/script.mjs")
