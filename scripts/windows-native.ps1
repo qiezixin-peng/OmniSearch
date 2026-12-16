@@ -34,23 +34,29 @@ function Get-AllServiceDefinitions([string]$McpProfile = "lite") {
     @(
         @{
             Name = "api"
-            Command = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-api.exe")
-            Arguments = @()
+            Command = $Python
+            LegacyCommand = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-api.exe")
+            Arguments = @("-m", "omnisearch.apps.api.main")
             WorkingDirectory = $ProjectRoot
             Port = 8000
+            Marker = "omnisearch.apps.api.main"
         },
         @{
             Name = "worker"
-            Command = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-worker.exe")
-            Arguments = @("--poll-interval", "1", "--heartbeat-file", $WorkerHeartbeat)
+            Command = $Python
+            LegacyCommand = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-worker.exe")
+            Arguments = @("-m", "omnisearch.apps.worker", "--poll-interval", "1", "--heartbeat-file", $WorkerHeartbeat)
             WorkingDirectory = $ProjectRoot
+            Marker = "omnisearch.apps.worker"
         },
         @{
             Name = "mcp"
-            Command = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-mcp.exe")
-            Arguments = @("--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8010", "--profile", $McpProfile)
+            Command = $Python
+            LegacyCommand = (Join-Path $ProjectRoot ".venv\Scripts\omnisearch-mcp.exe")
+            Arguments = @("-m", "omnisearch.apps.mcp.server", "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8010", "--profile", $McpProfile)
             WorkingDirectory = $ProjectRoot
             Port = 8010
+            Marker = "omnisearch.apps.mcp.server"
         },
         @{
             Name = "rsshub"
@@ -90,9 +96,67 @@ function Get-ManagedProcess([hashtable]$Service) {
     if ($null -eq $Process) {
         return $null
     }
-    if (-not [string]::IsNullOrWhiteSpace($Service.Command)) {
-        $ExpectedPath = [IO.Path]::GetFullPath($Service.Command)
-        if (-not [string]::Equals($Process.Path, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+
+    $CandidateMarkers = @(
+        @($Service.Marker, $Service.LegacyCommand) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    )
+    $CommandLineMatched = $false
+    if ($CandidateMarkers.Count -gt 0) {
+        try {
+            $CimProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $ManagedPid" -ErrorAction SilentlyContinue
+            if ($null -ne $CimProcess -and -not [string]::IsNullOrWhiteSpace($CimProcess.CommandLine)) {
+                foreach ($Needle in $CandidateMarkers) {
+                    if ($CimProcess.CommandLine.IndexOf($Needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        $CommandLineMatched = $true
+                        break
+                    }
+                }
+                if (-not $CommandLineMatched) {
+                    return $null
+                }
+                return $Process
+            }
+        }
+        catch {
+            # Fallback to executable path / listening port checks when CIM is unavailable.
+        }
+    }
+
+    if ($Service.Port) {
+        $ListeningOwningPid = @(
+            Get-NetTCPConnection -State Listen -LocalPort $Service.Port -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty OwningProcess
+        )
+        if ($ListeningOwningPid -contains $ManagedPid) {
+            return $Process
+        }
+    }
+    if ($Service.Name -eq "worker" -and (Test-Path -LiteralPath $WorkerHeartbeat)) {
+        try {
+            $Heartbeat = Get-Content -LiteralPath $WorkerHeartbeat -Raw | ConvertFrom-Json
+            if ([int]$Heartbeat.pid -eq $ManagedPid) {
+                return $Process
+            }
+        }
+        catch {
+        }
+    }
+
+    $ExpectedPaths = @(
+        @($Service.Command, $Service.LegacyCommand) |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { [IO.Path]::GetFullPath($_) }
+    )
+    if ($ExpectedPaths.Count -gt 0) {
+        $PathMatched = $false
+        foreach ($ExpectedPath in $ExpectedPaths) {
+            if ([string]::Equals($Process.Path, $ExpectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+                $PathMatched = $true
+                break
+            }
+        }
+        if (-not $PathMatched) {
             return $null
         }
     }
@@ -208,6 +272,49 @@ function Get-ProcessTreeIds([int]$RootPid) {
     @($Found)
 }
 
+function Resolve-ServiceLeafPid([hashtable]$Service, [int]$FallbackPid) {
+    if ($Service.Port) {
+        $Listener = Get-NetTCPConnection -State Listen -LocalPort $Service.Port -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($null -ne $Listener -and $Listener.OwningProcess -gt 0) {
+            return [int]$Listener.OwningProcess
+        }
+    }
+    if ($Service.Name -eq "worker" -and (Test-Path -LiteralPath $WorkerHeartbeat)) {
+        try {
+            $Heartbeat = Get-Content -LiteralPath $WorkerHeartbeat -Raw | ConvertFrom-Json
+            if ($Heartbeat.pid -and ([int]$Heartbeat.pid) -gt 0) {
+                $Alive = Get-Process -Id ([int]$Heartbeat.pid) -ErrorAction SilentlyContinue
+                if ($null -ne $Alive) {
+                    return [int]$Heartbeat.pid
+                }
+            }
+        }
+        catch {
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Service.Marker)) {
+        try {
+            $TreeIds = Get-ProcessTreeIds $FallbackPid
+            $AllProcesses = @(Get-CimInstance Win32_Process)
+            $Candidate = $AllProcesses |
+                Where-Object {
+                    ($TreeIds -contains [int]$_.ProcessId) -and
+                    -not [string]::IsNullOrWhiteSpace($_.CommandLine) -and
+                    $_.CommandLine.IndexOf($Service.Marker, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                } |
+                Sort-Object ProcessId -Descending |
+                Select-Object -First 1
+            if ($null -ne $Candidate) {
+                return [int]$Candidate.ProcessId
+            }
+        }
+        catch {
+        }
+    }
+    return $FallbackPid
+}
+
 function Get-ServiceProcessIds([hashtable]$Service) {
     $Ids = New-Object 'System.Collections.Generic.HashSet[int]'
     $Managed = Get-ManagedProcess $Service
@@ -215,21 +322,46 @@ function Get-ServiceProcessIds([hashtable]$Service) {
         foreach ($ProcessId in Get-ProcessTreeIds $Managed.Id) {
             [void]$Ids.Add($ProcessId)
         }
+        try {
+            $ManagedCim = Get-CimInstance Win32_Process -Filter "ProcessId = $($Managed.Id)" -ErrorAction SilentlyContinue
+            if ($null -ne $ManagedCim -and $ManagedCim.ParentProcessId -gt 0) {
+                $ParentCim = Get-CimInstance Win32_Process -Filter "ProcessId = $($ManagedCim.ParentProcessId)" -ErrorAction SilentlyContinue
+                if ($null -ne $ParentCim -and
+                    -not [string]::IsNullOrWhiteSpace($Service.Marker) -and
+                    -not [string]::IsNullOrWhiteSpace($ParentCim.CommandLine) -and
+                    $ParentCim.CommandLine.IndexOf($Service.Marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [void]$Ids.Add([int]$ParentCim.ProcessId)
+                }
+            }
+        }
+        catch {
+        }
     }
 
-    $Marker = $Service.Marker
-    if ([string]::IsNullOrWhiteSpace($Marker)) {
-        $Marker = $Service.Command
+    $SearchMarkers = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($Candidate in @($Service.Marker, $Service.LegacyCommand)) {
+        if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
+            $SearchMarkers.Add($Candidate)
+            $Leaf = [IO.Path]::GetFileName($Candidate)
+            if (-not [string]::IsNullOrWhiteSpace($Leaf) -and -not $SearchMarkers.Contains($Leaf)) {
+                $SearchMarkers.Add($Leaf)
+            }
+        }
     }
-    if (-not [string]::IsNullOrWhiteSpace($Marker)) {
+    if ($SearchMarkers.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($Service.Command)) {
+        $SearchMarkers.Add($Service.Command)
+    }
+    if ($SearchMarkers.Count -gt 0) {
         try {
             foreach ($Process in Get-CimInstance Win32_Process) {
-                if (-not [string]::IsNullOrWhiteSpace($Process.CommandLine) -and
-                    $Process.CommandLine.IndexOf(
-                        $Marker,
-                        [StringComparison]::OrdinalIgnoreCase
-                    ) -ge 0) {
-                    [void]$Ids.Add([int]$Process.ProcessId)
+                if ([string]::IsNullOrWhiteSpace($Process.CommandLine)) {
+                    continue
+                }
+                foreach ($Needle in $SearchMarkers) {
+                    if ($Process.CommandLine.IndexOf($Needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                        [void]$Ids.Add([int]$Process.ProcessId)
+                        break
+                    }
                 }
             }
         }
@@ -262,8 +394,13 @@ function Stop-ServiceProcess([hashtable]$Service) {
     if (Test-Path -LiteralPath $PidPath) {
         Remove-Item -LiteralPath $PidPath -Force
     }
-    if ($Service.Name -eq "worker" -and (Test-Path -LiteralPath $WorkerHeartbeat)) {
-        Remove-Item -LiteralPath $WorkerHeartbeat -Force
+    if ($Service.Name -eq "worker") {
+        if (Test-Path -LiteralPath $WorkerHeartbeat) {
+            Remove-Item -LiteralPath $WorkerHeartbeat -Force
+        }
+        foreach ($TempFile in Get-ChildItem -Path $ProcessDir -Filter "worker.heartbeat.json*.tmp" -File -ErrorAction SilentlyContinue) {
+            Remove-Item -LiteralPath $TempFile.FullName -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -284,6 +421,15 @@ function Start-ServiceProcess([hashtable]$Service) {
             $Extension = [IO.Path]::GetExtension($LogPath)
             $ArchivePath = Join-Path $ArchiveDir "$Leaf.$Timestamp$Extension"
             Move-Item -LiteralPath $LogPath -Destination $ArchivePath
+        }
+    }
+    $ArchivedLogs = @(
+        Get-ChildItem -Path $ArchiveDir -Filter "*.log" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending
+    )
+    if ($ArchivedLogs.Count -gt 60) {
+        foreach ($OldLog in $ArchivedLogs | Select-Object -Skip 60) {
+            Remove-Item -LiteralPath $OldLog.FullName -Force -ErrorAction SilentlyContinue
         }
     }
     $StartParameters = @{
@@ -312,7 +458,16 @@ function Start-ServiceProcess([hashtable]$Service) {
             [Environment]::SetEnvironmentVariable($Name, $PreviousEnvironment[$Name], "Process")
         }
     }
-    Set-Content -LiteralPath (Get-PidPath $Service.Name) -Value $Process.Id -Encoding ascii
+    $RecordedPid = $Process.Id
+    for ($Attempt = 0; $Attempt -lt 5; $Attempt++) {
+        $LeafPid = Resolve-ServiceLeafPid $Service $Process.Id
+        if ($LeafPid -ne $Process.Id) {
+            $RecordedPid = $LeafPid
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    Set-Content -LiteralPath (Get-PidPath $Service.Name) -Value $RecordedPid -Encoding ascii
 }
 
 function Wait-ServiceHealthy([hashtable]$Service, [int]$TimeoutSeconds = 45) {
@@ -366,6 +521,17 @@ function Ensure-Services {
     foreach ($Service in $Unhealthy) {
         if (-not (Wait-ServiceHealthy $Service)) {
             $Failed += $Service.Name
+        }
+        else {
+            $PidPath = Get-PidPath $Service.Name
+            $CurrentPid = 0
+            if (Test-Path -LiteralPath $PidPath) {
+                try { $CurrentPid = [int](Get-Content -LiteralPath $PidPath -Raw) } catch { $CurrentPid = 0 }
+            }
+            $LeafPid = Resolve-ServiceLeafPid $Service $CurrentPid
+            if ($LeafPid -gt 0 -and $LeafPid -ne $CurrentPid) {
+                Set-Content -LiteralPath $PidPath -Value $LeafPid -Encoding ascii
+            }
         }
     }
     if ($Failed.Count -gt 0) {

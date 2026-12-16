@@ -3,11 +3,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select, text
 
+from omnisearch.services.acquisition import AcquiredDocument
 from omnisearch.storage.database import Database
+from omnisearch.storage.documents import DocumentRepository
 from omnisearch.storage.maintenance import RuntimeMaintenanceService
+from omnisearch.storage.objects import LocalObjectStore
 from omnisearch.storage.tables import (
+    DocumentChunkRow,
     ProviderAttemptRow,
     ResearchEventRow,
     ResearchTaskRow,
@@ -22,6 +26,8 @@ def test_maintenance_prunes_orphan_drafts_old_attempts_and_stale_profiles(
     database = Database(f"sqlite:///{db_path.as_posix()}")
     database.create_schema()
     profiles_root = tmp_path / "chrome-profile"
+    runtime_dir = tmp_path / "runtime"
+    objects_dir = tmp_path / "objects"
 
     now = datetime.now(UTC)
     old_ts = now - timedelta(hours=48)
@@ -129,15 +135,87 @@ def test_maintenance_prunes_orphan_drafts_old_attempts_and_stale_profiles(
     default_dir = profiles_root / "google" / "default"
     active_dir = profiles_root / "google" / "activehash9999"
     fresh_dir = profiles_root / "google" / "freshhash5678"
-    acquisition_dir = profiles_root / "acquisition" / "oldcache"
-    for directory in (stale_dir, default_dir, active_dir, fresh_dir, acquisition_dir):
+    acquisition_stale = profiles_root / "acquisition" / "oldcache"
+    interact_stale = profiles_root / "interact" / "oldsession"
+    legacy_chromium_default = profiles_root / "diag123" / "Default"
+    for directory in (
+        stale_dir,
+        default_dir,
+        active_dir,
+        fresh_dir,
+        acquisition_stale,
+        interact_stale,
+        legacy_chromium_default,
+    ):
         directory.mkdir(parents=True)
 
     old_epoch = (now - timedelta(hours=96)).timestamp()
-    for directory in (stale_dir, default_dir, active_dir, acquisition_dir):
+    for directory in (
+        stale_dir,
+        default_dir,
+        active_dir,
+        acquisition_stale,
+        interact_stale,
+        legacy_chromium_default,
+    ):
         os.utime(directory, (old_epoch, old_epoch))
 
-    service = RuntimeMaintenanceService(database, profiles_root)
+    # Add legacy chunk text + empty legacy tables + orphan object + valid doc + logs/tmp
+    docs = DocumentRepository(database, object_store=LocalObjectStore(objects_dir))
+    stored = docs.store(
+        AcquiredDocument(
+            url="https://example.com/kept",
+            final_url="https://example.com/kept",
+            content_type="text/html",
+            acquisition_mode="http",
+            text="Substantive document kept in object store and versions table.",
+        )
+    )
+    with database.session_factory.begin() as session:
+        chunk_row = session.scalar(
+            select(DocumentChunkRow).where(DocumentChunkRow.version_id == str(stored.version_id))
+        )
+        assert chunk_row is not None
+        chunk_row.text = "redundant chunk duplicate"
+        session.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS search_sources (source_id TEXT PRIMARY KEY)"
+            )
+        )
+        session.execute(
+            text(
+                "CREATE TABLE IF NOT EXISTS source_adapters (adapter_id TEXT PRIMARY KEY)"
+            )
+        )
+
+    orphan_md = objects_dir / "documents" / "dead-doc" / "orphan.md"
+    orphan_md.parent.mkdir(parents=True, exist_ok=True)
+    orphan_md.write_text("orphan", encoding="utf-8")
+
+    archive_dir = runtime_dir / "logs" / "archive"
+    archive_dir.mkdir(parents=True)
+    old_log = archive_dir / "mcp.old.log"
+    old_log.write_text("old log", encoding="utf-8")
+    old_log_epoch = (now - timedelta(days=20)).timestamp()
+    os.utime(old_log, (old_log_epoch, old_log_epoch))
+    fresh_log = archive_dir / "mcp.fresh.log"
+    fresh_log.write_text("fresh log", encoding="utf-8")
+
+    proc_dir = runtime_dir / "processes"
+    proc_dir.mkdir(parents=True)
+    old_tmp = proc_dir / "worker.heartbeat.json.1.tmp"
+    old_tmp.write_text("tmp", encoding="utf-8")
+    old_tmp_epoch = (now - timedelta(hours=3)).timestamp()
+    os.utime(old_tmp, (old_tmp_epoch, old_tmp_epoch))
+    fresh_tmp = proc_dir / "worker.heartbeat.json.2.tmp"
+    fresh_tmp.write_text("fresh tmp", encoding="utf-8")
+
+    service = RuntimeMaintenanceService(
+        database,
+        profiles_root,
+        runtime_dir=runtime_dir,
+        object_store_path=objects_dir,
+    )
     summary = service.run_once(
         draft_older_than_hours=24.0,
         attempt_keep_days=30,
@@ -148,16 +226,78 @@ def test_maintenance_prunes_orphan_drafts_old_attempts_and_stale_profiles(
     assert summary == {
         "orphan_drafts_removed": 1,
         "provider_attempts_pruned": 1,
-        "chrome_profiles_removed": 1,
+        "chrome_profiles_removed": 4,
+        "runtime_logs_and_temp_cleaned": 2,
+        "sqlite_chunks_compacted": 1,
+        "orphan_objects_removed": 1,
     }
     with database.session_factory() as session:
         remaining_tasks = set(session.scalars(select(ResearchTaskRow.id)).all())
         remaining_attempts = session.scalars(select(ProviderAttemptRow)).all()
+        compacted_chunk = session.scalar(select(DocumentChunkRow))
     assert remaining_tasks == {recent_draft_id, planned_draft_id, completed_id}
     assert len(remaining_attempts) == 1
+    assert compacted_chunk is not None and compacted_chunk.text == ""
+    table_names = set(inspect(database.engine).get_table_names())
+    assert "search_sources" not in table_names
+    assert "source_adapters" not in table_names
     assert not stale_dir.exists()
+    assert not acquisition_stale.exists()
+    assert not interact_stale.exists()
+    assert not legacy_chromium_default.exists()
+    assert not (profiles_root / "diag123").exists()
     assert default_dir.exists()
     assert active_dir.exists()
     assert fresh_dir.exists()
-    assert acquisition_dir.exists()
+    assert not old_log.exists()
+    assert fresh_log.exists()
+    assert not old_tmp.exists()
+    assert fresh_tmp.exists()
+    assert not orphan_md.exists()
+    assert not orphan_md.parent.exists()
+    assert docs.get(stored.document_id)["text"].startswith("Substantive document")
+    database.engine.dispose()
+
+
+def test_maintenance_lru_caps_and_nonempty_legacy_table_safety(tmp_path: Path) -> None:
+    db_path = tmp_path / "lru.db"
+    database = Database(f"sqlite:///{db_path.as_posix()}")
+    database.create_schema()
+    profiles_root = tmp_path / "profiles"
+    runtime_dir = tmp_path / "runtime"
+    acq_dir = profiles_root / "acquisition"
+    acq_dir.mkdir(parents=True)
+    now = datetime.now(UTC).timestamp()
+
+    for idx in range(5):
+        p = acq_dir / f"host-{idx}"
+        p.mkdir()
+        ts = now - (5 - idx) * 60
+        os.utime(p, (ts, ts))
+
+    archive_dir = runtime_dir / "logs" / "archive"
+    archive_dir.mkdir(parents=True)
+    for idx in range(4):
+        f = archive_dir / f"run-{idx}.log"
+        f.write_text("x", encoding="utf-8")
+        ts = now - (4 - idx) * 60
+        os.utime(f, (ts, ts))
+
+    with database.session_factory.begin() as session:
+        session.execute(text("CREATE TABLE search_sources (source_id TEXT PRIMARY KEY)"))
+        session.execute(text("INSERT INTO search_sources(source_id) VALUES ('keep_me')"))
+
+    service = RuntimeMaintenanceService(database, profiles_root, runtime_dir=runtime_dir)
+    removed_profiles = service.cleanup_stale_chrome_profiles(
+        older_than_hours=720.0,
+        max_acquisition_profiles=2,
+    )
+    removed_logs = service.cleanup_runtime_logs_and_temp(max_archive_files=2)
+    service.compact_sqlite_storage()
+
+    assert removed_profiles == 3
+    assert sorted(p.name for p in acq_dir.iterdir()) == ["host-3", "host-4"]
+    assert removed_logs == 2
+    assert sorted(p.name for p in archive_dir.iterdir()) == ["run-2.log", "run-3.log"]
+    assert "search_sources" in inspect(database.engine).get_table_names()
     database.engine.dispose()

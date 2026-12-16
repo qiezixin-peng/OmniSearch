@@ -46,6 +46,38 @@ class PageAction(StrictModel):
     timeout_ms: int = Field(default=10_000, ge=100, le=120_000)
     delta_y: int = Field(default=600, ge=-20_000, le=20_000)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_action_aliases(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if data.get("type") in {"wait", "sleep"}:
+            data["type"] = "wait_ms"
+        ms_val = data.pop("ms", None)
+        dur_val = data.pop("duration_ms", None)
+        alias_timeout = ms_val if ms_val is not None else dur_val
+        if ("timeout_ms" not in data or data["timeout_ms"] is None) and alias_timeout is not None:
+            data["timeout_ms"] = alias_timeout
+        if data.get("type") == "wait_ms" and (
+            "timeout_ms" not in data or data["timeout_ms"] is None
+        ):
+            val = data.get("value")
+            if (isinstance(val, int) and not isinstance(val, bool)) or (
+                isinstance(val, str) and val.strip().isdigit()
+            ):
+                data["timeout_ms"] = int(val)
+                data["value"] = None
+        if (
+            data.get("type") == "wait_selector"
+            and not data.get("selector")
+            and isinstance(data.get("value"), str)
+            and data["value"].strip()
+        ):
+            data["selector"] = data["value"]
+            data["value"] = None
+        return data
+
     @model_validator(mode="after")
     def validate_action_fields(self) -> "PageAction":
         if self.type in {"click", "wait_selector", "evaluate_text"} and not self.selector:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -75,6 +76,8 @@ async def close_interact_entry(
     if session.manager is not None:
         with suppress(Exception):
             await session.manager.__aexit__(None, None, None)
+    if session.profile_dir is not None:
+        shutil.rmtree(session.profile_dir, ignore_errors=True)
 
 
 def _install_route_guard(
@@ -217,9 +220,14 @@ async def run_patchright_session(
         playwright = await manager.__aenter__()
         context = None
         try:
-            launch_args = (
-                ["--disable-gpu", "--disable-software-rasterizer"] if headless else []
-            )
+            launch_args = [
+                "--disable-component-update",
+                "--disable-background-networking",
+                "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,Translate",
+                "--disk-cache-size=33554432",
+            ]
+            if headless:
+                launch_args.extend(["--disable-gpu", "--disable-software-rasterizer"])
             context = await playwright.chromium.launch_persistent_context(
                 str(profile_dir),
                 channel=patchright_channel,
