@@ -3,6 +3,13 @@ name: Issue Triage
 on:
   issues:
     types: [opened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Optional issue number to verify triage API access without mutating labels"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   issues: write
@@ -10,8 +17,90 @@ permissions:
 
 jobs:
   triage:
+    if: ${{ github.event_name == 'issues' }}
     uses: qiezixin-peng/automation-kit/.github/workflows/issue-triage.yml@main
     with:
       stage: maintenance
       project_url: https://github.com/users/qiezixin-peng/projects/1
     secrets: inherit
+
+  triage-failure-diagnostics:
+    needs: triage
+    if: ${{ always() && needs.triage.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Report Issue Triage failure diagnostics
+        shell: bash
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          echo "::error title=Issue Triage Failed::Reusable issue-triage workflow failed for issue #${ISSUE_NUMBER:-unknown}. Inspect ${RUN_URL}."
+          {
+            echo "### Issue Triage Failure Diagnostics"
+            echo ""
+            echo "- **Issue**: #${ISSUE_NUMBER:-unknown}"
+            echo "- **Reusable workflow**: \`qiezixin-peng/automation-kit/.github/workflows/issue-triage.yml@main\`"
+            echo "- **Run URL**: ${RUN_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  triage-dispatch-verify:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Issue Triage API access and permissions
+        timeout-minutes: 3
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        with:
+          retries: 3
+          script: |
+            const { owner, repo } = context.repo;
+            const rawIssue = (process.env.ISSUE_NUMBER || '').trim();
+            try {
+              if (rawIssue) {
+                const issueNumber = Number(rawIssue);
+                if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+                  core.error(`Invalid issue_number input: ${rawIssue}`);
+                  core.setFailed(`Invalid issue_number input: ${rawIssue}`);
+                  return;
+                }
+                const { data: issue } = await github.rest.issues.get({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                });
+                if (issue.pull_request) {
+                  core.info(`#${issueNumber} is a pull request; issue triage skips pull requests.`);
+                  return;
+                }
+                const { data: labels } = await github.rest.issues.listLabelsOnIssue({
+                  owner,
+                  repo,
+                  issue_number: issueNumber,
+                  per_page: 100,
+                });
+                await core.summary
+                  .addHeading('Issue Triage Dispatch Verification')
+                  .addRaw(`Verified issue #${issueNumber} (${issue.state}) with ${labels.length} label(s).`, true)
+                  .write();
+                return;
+              }
+              const { data: issues } = await github.rest.issues.listForRepo({
+                owner,
+                repo,
+                state: 'open',
+                per_page: 5,
+              });
+              await core.summary
+                .addHeading('Issue Triage Dispatch Verification')
+                .addRaw(`Verified GitHub Issues API access (${issues.length} open item(s) sampled).`, true)
+                .write();
+            } catch (err) {
+              core.error(`Issue Triage dispatch verification failed (${err.status || 'unknown'}): ${err.message}`);
+              core.setFailed(`Issue Triage verification failed: ${err.message}`);
+            }

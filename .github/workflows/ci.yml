@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ai/dev]
   pull_request:
-    branches: [main]
+    branches: [main, ai/dev]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -12,15 +13,41 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        timeout-minutes: 3
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
       - name: Install package and dev dependencies
-        run: python -m pip install -e ".[dev]"
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          if ! python -m pip install -e ".[dev]"; then
+            echo "::error title=Dependency Install Failed::python -m pip install -e '.[dev]' failed."
+            echo "- ❌ \`python -m pip install -e \".[dev]\"\` failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Run ruff
-        run: ruff check src tests
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          if ! ruff check src tests; then
+            echo "::error title=Ruff Lint Failed::ruff check src tests reported errors."
+            echo "- ❌ \`ruff check src tests\` failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Run pytest
-        run: pytest -q
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          if ! pytest -q; then
+            echo "::error title=Pytest Suite Failed::pytest -q reported test failures."
+            echo "- ❌ \`pytest -q\` failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
