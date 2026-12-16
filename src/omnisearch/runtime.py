@@ -154,6 +154,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     repository = SqlResearchRepository(database)
     provider_telemetry = ProviderTelemetryRepository(database)
     repository.reconcile_cancelled_queries()
+    resolved_object_store_path: Path | None = None
     if settings.object_store_backend == "s3":
         object_store = S3ObjectStore(
             settings.s3_bucket,
@@ -167,7 +168,13 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
             region=settings.s3_region,
         )
     else:
-        object_store = LocalObjectStore(settings.object_store_path)
+        resolved_object_store_path = (
+            settings.runtime_dir / "objects"
+            if settings.object_store_path == Path(".runtime/objects")
+            and settings.runtime_dir != Path(".runtime")
+            else settings.object_store_path
+        )
+        object_store = LocalObjectStore(resolved_object_store_path)
     documents = DocumentRepository(database, object_store=object_store)
     coordinator = ResearchCoordinator(repository)
     sources = build_default_registry()
@@ -182,14 +189,18 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     scrapling = ScraplingFetcher(
         secret_resolver=sticky_proxy.resolve,
         disable_gpu=settings.browser_disable_gpu,
+        disable_background_downloads=settings.browser_disable_background_downloads,
         pool_idle_seconds=settings.browser_pool_idle_seconds,
+        pool_max_sessions=settings.browser_pool_max_sessions,
     )
     patchright = PatchrightFetcher(
         channel=settings.patchright_channel,
         headless=settings.browser_headless,
         disable_gpu=settings.browser_disable_gpu,
+        disable_background_downloads=settings.browser_disable_background_downloads,
         secret_resolver=sticky_proxy.resolve,
         pool_idle_seconds=settings.browser_pool_idle_seconds,
+        pool_max_contexts=settings.browser_pool_max_sessions,
     )
     browser_fallbacks = [scrapling]
     camoufox_python = settings.camoufox_python.expanduser().resolve()
@@ -300,8 +311,8 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     sources.get("reddit").enabled_by_default = bool(reddit_client_id and reddit_client_secret)
     sources.get("semantic_scholar").enabled_by_default = bool(semantic_scholar_key)
     sources.get("x").enabled_by_default = bool(x_token)
-    openalex_adapter = OpenAlexAdapter(api_key=openalex_key)
-    crossref_adapter = CrossrefAdapter()
+    openalex_adapter = OpenAlexAdapter(api_key=openalex_key, polite_email=settings.polite_email)
+    crossref_adapter = CrossrefAdapter(polite_email=settings.polite_email)
     rsshub_routes = [route.strip() for route in settings.rsshub_routes.split(",") if route.strip()]
     provider_adapters = [
         GitHubSearchAdapter(
@@ -385,7 +396,12 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         max_acquisition_concurrency=settings.acquisition_concurrency,
     )
     jobs = JobQueue(database)
-    maintenance = RuntimeMaintenanceService(database, settings.chrome_user_data_dir)
+    maintenance = RuntimeMaintenanceService(
+        database,
+        settings.chrome_user_data_dir,
+        runtime_dir=settings.runtime_dir,
+        object_store_path=resolved_object_store_path,
+    )
     return OmniRuntime(
         database=database,
         repository=repository,

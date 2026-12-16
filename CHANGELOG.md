@@ -2,6 +2,22 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.4.0 — 2026-12-16
+
+### Added & Changed
+
+- **磁盘空间治理、浏览器防膨胀与全量维护 GC（P0/P2）**：
+  1. 修复 `RuntimeMaintenanceService` 永久豁免 `chrome-profile/acquisition` 及 `Default` 大小写碰撞漏回收的历史缺陷，新增按源 LRU 数量上限（`acquisition` 默认最多保留 16 个、各浏览器源默认最多保留 8 个）及空目录清理；`DocumentAcquisitionService` 改为按小写源站域名共享资料目录，单页面外链上限裁剪至 100 条，并拦截反爬挑战页、登录墙与未渲染空 SPA 壳直接入库；`interact_page` 在会话关闭或驱逐时自动删除临时浏览器资料目录。
+  2. 为 `ScraplingFetcher`、`PatchrightFetcher` 与 `interact_backends` 注入后台模型下载与磁盘缓存限制开关（禁用 Chromium `OptimizationGuideModelDownloading`、组件更新与后台网络，限制磁盘/媒体缓存上限），浏览器池容量提升至 `4`，且 `ScraplingFetcher` 在常规页面导航超时但会话存活时仅回收标签页而不销毁驻留浏览器进程；修复 Windows Python 3.14 下 `CamoufoxFetcher` 子进程管道 `_transport` GC 报错。
+  3. 消除 SQLite `document_chunks.text` 的正文重复落盘（改为基于 `DocumentVersionRow.text` 偏移切片重建与检索），压缩 `search_results.raw_payload` 中的嵌套冗余字段，移除未使用的 `search_sources` / `source_adapters` 空表定义，并在维护任务中新增分块压缩、`WAL` 检查点、孤立对象存储清理、归档日志保留上限及残留 `.tmp` 清理；MCP 服务首次维护延迟缩短至 `45s`。
+- **智能查询选源、`site:` 域名过滤、代理跨区轮换与学术/网页源提速（P0/P1）**：
+  1. MCP `search` 与 `search_batch` 在缺省 `sources` 时由硬编码 6 源扇出升级为 `select_default_sources` 动态启发式选源；`MultiSourceSearchService` 在存在 `site:` 或 `domain` 限定时自动跳过不支持域名过滤的非目标源，避免电商/政务等站点查询误冲击学术与代码 API；`SearchPlanner` 仅在学术意图下为反例核验子问题附加 `ACADEMIC` 类别，并校准 `ResearchExecutionService` 多语种覆盖率阈值与通用缩写词误判。
+  2. 私有粘性代理在构建 `OmniSearch-Egress` 时剔除重复的 `[HEALTHY:*]` 包装节点并按物理 `(server, port)` 去重，限流/传输故障轮换时优先跨地理区域（如从受限香港出口跳往日本/新加坡/台湾/美国低延迟出口），并在启动时对超过 1 MiB 的 `mihomo.log` 自动轮转。
+  3. Google 搜索禁用 `load_dom` 并拦截非核心遥测/小组件域名，提速 `/goto?` 并行跳转解析，同时将 `browser_global_concurrency` 默认提升至 `2` 解除 `google` 与 `duckduckgo` 全局串行阻塞；DuckDuckGo 全面切至 `scrapling` 隐蔽回退链并将总预算压至 `<=26s`；修复 `ArxivAdapter` HTML 回退 `size=10` 触发 `HTTP 400` 误熔断的缺陷（映射合法分页 `>=25`、清洗查询冒号、收敛超时预算），并为 `OpenAlexAdapter` / `CrossrefAdapter` 增加 `OMNISEARCH_POLITE_EMAIL` Polite Pool 支持与长 `Retry-After` `429` 快速失败。
+- **可观测性降噪、工具人体工学与超大文件模块化拆分（P2/P3）**：
+  1. 抑制 `httpx`/`httpcore`/`trafilatura`/`scrapling` 第三方 `INFO` 刷屏、OAuth `.well-known` `404` 探测访问日志及 Windows Proactor 客户端断连噪音；`fetch_page`、`interact_page` 与 `call_advanced_tool`（支持 `web_search` 等常用别名）将预期业务错误统一包装为 `ToolError`；`PageAction` 兼容 `wait`/`sleep`、`ms` 与 `wait_selector.value` 直觉写法；`windows-native.ps1` 改为 `python -m` 直启并精确记录真实服务叶进程 PID。
+  2. 拆分 `storage/repository_ranking.py`、`providers/api/discovery_media.py`、`providers/catalog_extended.py` 与 `apps/mcp/gateway.py`，所有源码文件行数均降至 450 行架构阈值以下。
+
 ## 0.3.2 — 2026-12-03
 
 ### Added

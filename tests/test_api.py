@@ -68,6 +68,8 @@ def test_api_diagnostics_alias_and_maintenance_endpoint(tmp_path, monkeypatch) -
     monkeypatch.setenv(
         "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'diag.db').as_posix()}"
     )
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     from omnisearch.config import get_settings
 
@@ -91,6 +93,9 @@ def test_api_diagnostics_alias_and_maintenance_endpoint(tmp_path, monkeypatch) -
             "orphan_drafts_removed",
             "provider_attempts_pruned",
             "chrome_profiles_removed",
+            "runtime_logs_and_temp_cleaned",
+            "sqlite_chunks_compacted",
+            "orphan_objects_removed",
         }
     get_settings.cache_clear()
 
@@ -137,6 +142,7 @@ def test_api_extract_structured_endpoint(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv(
         "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'extract_api.db').as_posix()}"
     )
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     from omnisearch.config import get_settings
 
     get_settings.cache_clear()

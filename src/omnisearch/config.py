@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     github_token: SecretStr | None = None
     brave_search_api_key: SecretStr | None = None
     openalex_api_key: SecretStr | None = None
+    polite_email: str | None = None
     semantic_scholar_api_key: SecretStr | None = None
     reddit_client_id: SecretStr | None = None
     reddit_client_secret: SecretStr | None = None
@@ -45,7 +46,9 @@ class Settings(BaseSettings):
     ego_script_dir: Path = Path(".runtime/ego-scripts")
     browser_headless: bool = True
     browser_disable_gpu: bool = True
+    browser_disable_background_downloads: bool = True
     browser_pool_idle_seconds: float = Field(default=90.0, gt=0)
+    browser_pool_max_sessions: int = Field(default=4, ge=1, le=16)
     patchright_channel: str = "chrome"
     camoufox_enabled: bool = True
     camoufox_python: Path = Path(".venv-camoufox312/Scripts/python.exe")
@@ -58,7 +61,7 @@ class Settings(BaseSettings):
     mihomo_executable: Path = Path("C:/Program Files/Clash Verge/verge-mihomo.exe")
     search_api_timeout_seconds: float = Field(default=20.0, gt=0)
     search_browser_timeout_seconds: float = Field(default=35.0, gt=0)
-    browser_global_concurrency: int = Field(default=1, ge=1, le=8)
+    browser_global_concurrency: int = Field(default=2, ge=1, le=8)
     search_cache_ttl_seconds: float = Field(default=900.0, ge=0)
     search_cache_max_entries: int = Field(default=2048, ge=1, le=100000)
     research_query_concurrency: int = Field(default=8, ge=1, le=64)
