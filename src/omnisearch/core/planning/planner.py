@@ -251,7 +251,10 @@ class SearchPlanner:
         questions.append(
             PlannedSubQuestion(
                 objective="寻找反例、限制、失败条件和相互冲突的说法",
-                categories={SourceCategory.WEB, SourceCategory.ACADEMIC},
+                categories=(
+                    {SourceCategory.WEB}
+                    | ({SourceCategory.ACADEMIC} if SourceCategory.ACADEMIC in requested else set())
+                ),
                 evidence_requirements=["至少两个独立来源", "限制或反对证据"],
                 depends_on=[primary.id],
             )

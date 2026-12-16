@@ -8,9 +8,12 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from omnisearch import __version__
+from omnisearch.apps.mcp.gateway import LITE_MCP_TOOLS, mcp_maintenance_loop
+from omnisearch.apps.mcp.gateway import build_mcp_server as _build_gateway_server
 from omnisearch.apps.mcp.planning_helpers import (
     AgentDiscoveryResult,
     AgentPlannedQuery,
@@ -33,6 +36,7 @@ from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
 from omnisearch.domain.enums import Channel, ResearchStatus
 from omnisearch.domain.models import SearchResult
 from omnisearch.services.search import QuickSearchCommand
+from omnisearch.services.search_models import select_default_sources
 
 if TYPE_CHECKING:
     from omnisearch.runtime import OmniRuntime
@@ -50,28 +54,6 @@ __all__ = [
     "run",
     "runtime",
 ]
-
-LITE_MCP_TOOLS: frozenset[str] = frozenset(
-    {
-        "search",
-        "map_site",
-        "fetch_page",
-        "extract_structured",
-        "interact_page",
-        "search_documents",
-        "research_start",
-        "research_status",
-        "research_get_result",
-        "get_provider_diagnostics",
-    }
-)
-
-_LITE_INSTRUCTIONS = (
-    "Use search, map_site, fetch_page, extract_structured, interact_page "
-    "(pass close_session=true on final step), search_documents, and research_* for core "
-    "workflows. Use call_advanced_tool(tool_name='list') / call_advanced_tool(...) for all "
-    "14 additional tools (crawl_site, merge_search_results, verify_claim, etc.) in-process."
-)
 
 async def _aclose_runtime() -> None:
     global _runtime
@@ -125,11 +107,15 @@ async def search(
     language: str | None = None,
     max_results_per_source: int = 10,
 ) -> dict[str, Any]:
-    response = await runtime().search.search(
+    engine = runtime()
+    selected = (
+        select_default_sources(query, engine.search.configured_sources)
+        if sources is None
+        else sources
+    )
+    response = await engine.search.search(
         QuickSearchCommand(
-            query=query,
-            sources=sources or ["google", "duckduckgo", "github", "arxiv", "crossref", "openalex"],
-            language=language,
+            query=query, sources=selected, language=language,
             max_results_per_source=max_results_per_source,
         )
     )
@@ -144,20 +130,14 @@ async def search_batch(
     max_results_per_source: int = 10,
 ) -> list[dict[str, Any]]:
     return await run_search_batch(
-        runtime(),
-        queries,
-        sources=sources,
-        language=language,
+        runtime(), queries, sources=sources, language=language,
         max_results_per_source=max_results_per_source,
     )
 
 
 @mcp.tool(description="Search an explicit subset of registered sources.")
 async def search_sources(
-    query: str,
-    sources: list[str],
-    language: str | None = None,
-    max_results_per_source: int = 10,
+    query: str, sources: list[str], language: str | None = None, max_results_per_source: int = 10
 ) -> dict[str, Any]:
     if not sources:
         raise ValueError("at least one source is required")
@@ -176,19 +156,11 @@ def merge_search_results(results: list[AgentDiscoveryResult]) -> dict[str, Any]:
         raise ValueError("results must contain between 1 and 500 items")
     records = [
         SearchResult(
-            source_id=item.source_id,
-            adapter_id=f"{item.discovery_path}_import",
-            channel=Channel.BROWSER,
-            result_type=item.result_type,
-            title=item.title,
-            url=item.url,
-            original_language=item.language,
-            snippet=item.snippet,
+            source_id=item.source_id, adapter_id=f"{item.discovery_path}_import",
+            channel=Channel.BROWSER, result_type=item.result_type, title=item.title,
+            url=item.url, original_language=item.language, snippet=item.snippet,
             external_identifiers=item.external_identifiers,
-            raw_payload={
-                "discovery_path": item.discovery_path,
-                "query": item.query,
-            },
+            raw_payload={"discovery_path": item.discovery_path, "query": item.query},
         )
         for item in results
     ]
@@ -213,15 +185,9 @@ async def research_start(
     queries: list[AgentPlannedQuery] | None = None,
 ) -> dict[str, Any]:
     return await start_research_task(
-        runtime(),
-        question=question,
-        original_language=original_language,
-        max_rounds=max_rounds,
-        max_queries=max_queries,
-        max_pages_to_fetch=max_pages_to_fetch,
-        sub_questions=sub_questions,
-        queries=queries,
-        schedule_worker=_schedule_worker,
+        runtime(), question=question, original_language=original_language,
+        max_rounds=max_rounds, max_queries=max_queries, max_pages_to_fetch=max_pages_to_fetch,
+        sub_questions=sub_questions, queries=queries, schedule_worker=_schedule_worker,
     )
 
 
@@ -232,9 +198,7 @@ async def research_continue(research_id: str) -> dict[str, Any]:
 
 @mcp.tool(description="Cancel a queued or running research task and stop new provider work.")
 def research_cancel(research_id: str) -> dict[str, Any]:
-    engine = runtime()
-    identifier = UUID(research_id)
-    task = engine.coordinator.change_status(identifier, ResearchStatus.CANCELLED)
+    task = runtime().coordinator.change_status(UUID(research_id), ResearchStatus.CANCELLED)
     return {
         "research_id": research_id,
         "status": task.status.value,
@@ -287,13 +251,8 @@ def evaluate_search_quality(
     from omnisearch.quality.metrics import evaluate_quality
 
     return evaluate_quality(
-        retrieved_keys,
-        set(relevant_keys),
-        source_ids=source_ids,
-        languages=languages,
-        primary_flags=primary_flags,
-        citation_checks=citation_checks,
-        k=k,
+        retrieved_keys, set(relevant_keys), source_ids=source_ids, languages=languages,
+        primary_flags=primary_flags, citation_checks=citation_checks, k=k,
     ).model_dump(mode="json")
 
 
@@ -304,29 +263,27 @@ async def fetch_page(
     solve_cloudflare: bool = True,
     respect_robots_txt: bool = True,
 ) -> dict[str, Any]:
-    from omnisearch.services.acquisition import AcquisitionRequest
+    from omnisearch.fetchers import FetchPolicyError
+    from omnisearch.security import UnsafeUrlError
+    from omnisearch.services.acquisition import AcquisitionError, AcquisitionRequest
 
     engine = runtime()
-    document = await engine.acquisition.fetch(
-        AcquisitionRequest(
-            url=url,
-            use_browser_fallback=use_browser_fallback,
-            solve_cloudflare=solve_cloudflare,
-            respect_robots_txt=respect_robots_txt,
+    try:
+        document = await engine.acquisition.fetch(
+            AcquisitionRequest(
+                url=url, use_browser_fallback=use_browser_fallback,
+                solve_cloudflare=solve_cloudflare, respect_robots_txt=respect_robots_txt,
+            )
         )
-    )
+    except (FetchPolicyError, AcquisitionError, UnsafeUrlError) as error:
+        raise ToolError(f"{type(error).__name__}: {error}") from error
     stored = engine.documents.store(document)
-    return {
-        "document": document.model_dump(mode="json"),
-        "stored": stored.model_dump(mode="json"),
-    }
+    return {"document": document.model_dump(mode="json"), "stored": stored.model_dump(mode="json")}
 
 
 @mcp.tool(description="Fetch and persist several public pages or PDFs concurrently.")
 async def fetch_batch(
-    urls: list[str],
-    use_browser_fallback: bool = True,
-    solve_cloudflare: bool = True,
+    urls: list[str], use_browser_fallback: bool = True, solve_cloudflare: bool = True
 ) -> list[dict[str, Any]]:
     return await fetch_urls_batch(
         runtime(),
@@ -356,14 +313,9 @@ async def crawl_site(
 
     report = await runtime().crawler.crawl(
         CrawlRequest(
-            seed_url=seed_url,
-            max_pages=max_pages,
-            max_depth=max_depth,
-            concurrency=concurrency,
-            same_host=same_host,
-            allowed_domains=allowed_domains or [],
-            use_browser_fallback=use_browser_fallback,
-            solve_cloudflare=solve_cloudflare,
+            seed_url=seed_url, max_pages=max_pages, max_depth=max_depth,
+            concurrency=concurrency, same_host=same_host, allowed_domains=allowed_domains or [],
+            use_browser_fallback=use_browser_fallback, solve_cloudflare=solve_cloudflare,
         )
     )
     return report.model_dump(mode="json")
@@ -381,9 +333,7 @@ def get_document(document_id: str) -> dict[str, Any]:
     )
 )
 def search_documents(
-    query: str,
-    research_id: str | None = None,
-    limit: int = 20,
+    query: str, research_id: str | None = None, limit: int = 20
 ) -> list[dict[str, Any]]:
     identifier = UUID(research_id) if research_id else None
     return runtime().documents.search_chunks(query, research_id=identifier, limit=limit)
@@ -422,91 +372,13 @@ register_vnext_tools(mcp, runtime)
 
 def build_mcp_server(profile: str = "full") -> MCPServer:
     """Return the full 24-tool MCPServer or a 10-tool lite server with gateway access."""
-    if profile == "full":
-        return mcp
-    if profile == "lite":
-        profiled = MCPServer(
-            "OmniSearch",
-            description=mcp.description,
-            version=mcp.version,
-            instructions=_LITE_INSTRUCTIONS,
-        )
-        for tool in mcp._tool_manager.list_tools():
-            if tool.name in LITE_MCP_TOOLS:
-                profiled.add_tool(
-                    tool.fn,
-                    name=tool.name,
-                    title=tool.title,
-                    description=tool.description,
-                    annotations=tool.annotations,
-                    icons=tool.icons,
-                    meta=tool.meta,
-                )
-
-        @profiled.tool(
-            description=(
-                "List or invoke any of the 14 advanced OmniSearch tools (e.g. crawl_site, "
-                "merge_search_results, verify_claim, list_sources, get_document, search_batch, "
-                "fetch_batch) in-process without restarting. Pass tool_name='list' for schemas."
-            )
-        )
-        async def call_advanced_tool(
-            tool_name: str,
-            arguments: dict[str, Any] | None = None,
-            ctx: Context | None = None,
-        ) -> dict[str, Any]:
-            normalized = tool_name.strip()
-            if normalized == "list":
-                requested = (arguments or {}).get("tool")
-                advanced = [
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters,
-                    }
-                    for tool in sorted(
-                        mcp._tool_manager.list_tools(), key=lambda item: item.name
-                    )
-                    if tool.name not in LITE_MCP_TOOLS
-                    and (not requested or tool.name == requested)
-                ]
-                return {"count": len(advanced), "advanced_tools": advanced}
-            if normalized == "call_advanced_tool" or mcp._tool_manager.get_tool(normalized) is None:
-                raise ValueError(
-                    f"unknown OmniSearch tool: {normalized!r}; "
-                    "call with tool_name='list' to inspect available advanced tools"
-                )
-            result = await mcp._tool_manager.call_tool(
-                normalized,
-                arguments or {},
-                context=ctx,
-                convert_result=False,
-            )
-            return {"tool_name": normalized, "result": result}
-
-        return profiled
-    raise ValueError(f"unsupported MCP profile: {profile}")
-
-
-async def _mcp_maintenance_loop(interval_seconds: float = 21_600.0) -> None:
-    """Run periodic runtime cleanup in single-process HTTP mode without eager startup work."""
-    while True:
-        await asyncio.sleep(interval_seconds)
-        engine = _runtime
-        if engine is not None and getattr(engine, "maintenance", None) is not None:
-            with suppress(Exception):
-                await asyncio.to_thread(
-                    engine.maintenance.run_once,
-                    active_profile_dirs=engine.active_chrome_profile_dirs(),
-                )
+    return _build_gateway_server(mcp, profile)
 
 
 async def _serve_mcp(args: argparse.Namespace) -> None:
     profile = getattr(args, "profile", "full")
     active_mcp = build_mcp_server(profile)
-    maintenance_task = (
-        asyncio.create_task(_mcp_maintenance_loop()) if args.transport != "stdio" else None
-    )
+    maintenance_task = asyncio.create_task(mcp_maintenance_loop(lambda: _runtime))
     try:
         if args.transport == "stdio":
             await active_mcp.run_stdio_async()
@@ -514,16 +386,12 @@ async def _serve_mcp(args: argparse.Namespace) -> None:
             # Stateless HTTP logs "Terminating session: None" at INFO on every call.
             logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
             await active_mcp.run_streamable_http_async(
-                host=args.host,
-                port=args.port,
-                stateless_http=True,
-                json_response=True,
+                host=args.host, port=args.port, stateless_http=True, json_response=True
             )
     finally:
-        if maintenance_task is not None:
-            maintenance_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await maintenance_task
+        maintenance_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await maintenance_task
         await _aclose_runtime()
 
 

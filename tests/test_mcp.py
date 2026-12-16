@@ -16,6 +16,7 @@ async def test_mcp_exposes_agent_first_tools(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     server._runtime = None
 
@@ -221,6 +222,7 @@ async def test_research_start_invalid_source_leaves_no_orphan_draft_task(
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -261,6 +263,7 @@ async def test_mcp_diagnostics_runtime_and_research_start_normalizes_aliases(
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -307,6 +310,7 @@ async def test_mcp_map_site_calls_runtime_mapper(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -350,6 +354,7 @@ async def test_mcp_extract_structured_persisted_document(tmp_path, monkeypatch) 
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -397,6 +402,7 @@ async def test_mcp_interact_page_and_close_session(tmp_path, monkeypatch) -> Non
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -603,6 +609,7 @@ async def test_mcp_lite_interact_page_closes_session_with_empty_actions(
     monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
     monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
     get_settings.cache_clear()
     engine = build_runtime()
     monkeypatch.setattr(server, "_runtime", engine)
@@ -638,6 +645,106 @@ async def test_mcp_lite_interact_page_closes_session_with_empty_actions(
             )
             assert res.structured_content["session_id"] == "lite-sess-1"
             assert seen == {"session_id": "lite-sess-1", "actions": [], "close_session": True}
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_smart_default_source_routing_and_gateway_aliases(
+    tmp_path, monkeypatch
+) -> None:
+    from omnisearch.services.search import QuickSearchResponse
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_route.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+
+    recorded: list[tuple[str, list[str]]] = []
+
+    async def fake_search(command):
+        recorded.append((command.query, list(command.sources)))
+        return QuickSearchResponse(query=command.query, results=[], failures=[])
+
+    monkeypatch.setattr(engine.search, "search", fake_search)
+    try:
+        async with Client(server.mcp) as client:
+            await client.call_tool("search", {"query": "site:item.jd.com 机械键盘"})
+            await client.call_tool("search", {"query": "Python asyncio library"})
+            await client.call_tool("search", {"query": "attention is all you need paper arxiv"})
+            await client.call_tool(
+                "search_batch",
+                {"queries": ["site:item.jd.com 价格", "astral-sh/ruff python"]},
+            )
+        async with Client(server.build_mcp_server("lite")) as lite_client:
+            aliased = await lite_client.call_tool(
+                "call_advanced_tool",
+                {"tool_name": "web_search", "arguments": {"query": "site:item.jd.com 键盘"}},
+            )
+            assert aliased.structured_content["tool_name"] == "search"
+
+        assert recorded[0][1] == ["google", "duckduckgo"]
+        assert "github" in recorded[1][1]
+        assert "arxiv" not in recorded[1][1]
+        assert {"openalex", "crossref", "arxiv"} <= set(recorded[2][1])
+        assert recorded[3][1] == ["google", "duckduckgo"]
+        assert "github" in recorded[4][1]
+        assert recorded[5][1] == ["google", "duckduckgo"]
+    finally:
+        server._runtime = None
+        engine.close()
+        get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_mcp_fetch_page_and_interact_page_wrap_errors_as_tool_error(
+    tmp_path, monkeypatch
+) -> None:
+    from omnisearch.fetchers import FetchPolicyError
+    from omnisearch.services.acquisition import AcquisitionError
+
+    db_url = f"sqlite:///{(tmp_path / 'mcp_err.db').as_posix()}"
+    monkeypatch.setenv("OMNISEARCH_DATABASE_URL", db_url)
+    monkeypatch.setenv("OMNISEARCH_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("OMNISEARCH_CHROME_USER_DATA_DIR", str(tmp_path / "chrome-profile"))
+    monkeypatch.setenv("OMNISEARCH_EGO_SCRIPT_DIR", str(tmp_path / "ego-scripts"))
+    monkeypatch.setenv("OMNISEARCH_OBJECT_STORE_PATH", str(tmp_path / "objects"))
+    get_settings.cache_clear()
+    engine = build_runtime()
+    monkeypatch.setattr(server, "_runtime", engine)
+
+    next_error: list[Exception] = [
+        FetchPolicyError("robots.txt disallows OmniSearch"),
+        AcquisitionError("HTTP 404"),
+    ]
+
+    async def failing_fetch(command):
+        raise next_error.pop(0)
+
+    monkeypatch.setattr(engine.acquisition, "fetch", failing_fetch)
+    try:
+        async with Client(server.mcp) as client:
+            robots_res = await client.call_tool("fetch_page", {"url": "https://example.com/private"})
+            assert robots_res.is_error is True
+            assert "FetchPolicyError" in robots_res.content[0].text
+
+            acq_res = await client.call_tool("fetch_page", {"url": "https://example.com/missing"})
+            assert acq_res.is_error is True
+            assert "AcquisitionError" in acq_res.content[0].text
+
+            interact_res = await client.call_tool(
+                "interact_page",
+                {"url": "https://example.com", "actions": [{"type": "click"}]},
+            )
+            assert interact_res.is_error is True
+            assert "ValidationError" in interact_res.content[0].text
     finally:
         server._runtime = None
         engine.close()

@@ -7,7 +7,12 @@ import pytest
 from omnisearch.domain.enums import Channel, SourceCategory
 from omnisearch.domain.models import ProviderCapabilities, SearchRequest, SearchResult
 from omnisearch.providers.base import ProviderAdapter, ProviderError
-from omnisearch.services.search import MultiSourceSearchService, QuickSearchCommand
+from omnisearch.services.search import (
+    MultiSourceSearchService,
+    QuickSearchCommand,
+    extract_site_hosts,
+    select_default_sources,
+)
 
 
 class FakeAdapter(ProviderAdapter):
@@ -510,3 +515,96 @@ async def test_search_normalizes_source_aliases_before_dispatch() -> None:
 
     assert response.failures == []
     assert [item.primary.source_id for item in response.results] == ["google", "duckduckgo"]
+
+
+def test_extract_site_hosts_and_select_default_sources() -> None:
+    assert extract_site_hosts("site:item.jd.com/100012.html 机械键盘") == ["item.jd.com"]
+    assert extract_site_hosts("ruff", domain="https://GitHub.com/astral-sh/ruff") == ["github.com"]
+
+    assert select_default_sources("site:item.jd.com 机械键盘 价格") == ["google", "duckduckgo"]
+    assert select_default_sources("site:github.com/astral-sh/ruff") == [
+        "github",
+        "google",
+        "duckduckgo",
+    ]
+    assert select_default_sources("site:arxiv.org/abs/1706.03762") == [
+        "arxiv",
+        "google",
+        "duckduckgo",
+    ]
+    assert select_default_sources("astral-sh/ruff python linter") == [
+        "google",
+        "duckduckgo",
+        "github",
+    ]
+    assert select_default_sources("audio watermark detection paper") == [
+        "google",
+        "duckduckgo",
+        "openalex",
+        "crossref",
+        "arxiv",
+    ]
+    assert select_default_sources("机械键盘 价格 推荐") == ["google", "duckduckgo"]
+
+
+@pytest.mark.asyncio
+async def test_search_skips_domain_ineligible_sources_when_site_present() -> None:
+    class DomainFilterBrowserAdapter(FakeBrowserAdapter):
+        def __init__(self, source_id: str) -> None:
+            super().__init__(source_id)
+            self.calls = 0
+
+        @property
+        def capabilities(self) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                source_id=self.source_id,
+                adapter_id=f"{self.source_id}_browser",
+                category=SourceCategory.WEB,
+                channel=Channel.BROWSER,
+                supports_domain_filter=True,
+            )
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            self.calls += 1
+            yield paper(self.source_id, f"https://example.org/{self.source_id}")
+
+    class CountingApiAdapter(FakeAdapter):
+        def __init__(self, source_id: str) -> None:
+            super().__init__(source_id)
+            self.calls = 0
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            self.calls += 1
+            yield paper(self.source_id, f"https://example.org/{self.source_id}")
+
+    google = DomainFilterBrowserAdapter("google")
+    ddg = DomainFilterBrowserAdapter("duckduckgo")
+    github = CountingApiAdapter("github")
+    arxiv = CountingApiAdapter("arxiv")
+    openalex = CountingApiAdapter("openalex")
+    service = MultiSourceSearchService([google, ddg, github, arxiv, openalex])
+
+    await service.search(
+        QuickSearchCommand(
+            query="site:item.jd.com keyboard",
+            sources=["google", "duckduckgo", "github", "arxiv", "openalex"],
+        )
+    )
+    assert google.calls == 1
+    assert ddg.calls == 1
+    assert github.calls == 0
+    assert arxiv.calls == 0
+    assert openalex.calls == 0
+
+    await service.search(
+        QuickSearchCommand(
+            query="site:github.com ruff",
+            sources=["google", "github", "arxiv"],
+        )
+    )
+    assert google.calls == 2
+    assert github.calls == 1
+    assert arxiv.calls == 0
+
+    await service.search(QuickSearchCommand(query="site:item.jd.com keyboard", sources=["arxiv"]))
+    assert arxiv.calls == 1

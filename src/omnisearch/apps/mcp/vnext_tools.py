@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 if TYPE_CHECKING:
     from omnisearch.runtime import OmniRuntime
@@ -92,22 +93,28 @@ def register_vnext_tools(mcp: MCPServer, get_runtime: Callable[[], OmniRuntime])
         store_document: bool = True,
         timeout_ms: int = 30_000,
     ) -> dict[str, Any]:
+        from pydantic import ValidationError
+
+        from omnisearch.security import UnsafeUrlError
         from omnisearch.services.interact import PageAction, PageInteractRequest
 
-        parsed_actions = [PageAction.model_validate(item) for item in (actions or [])]
-        result = await get_runtime().interactor.interact(
-            PageInteractRequest(
-                url=url,
-                session_id=session_id,
-                backend=backend,
-                actions=parsed_actions,
-                keep_session=keep_session,
-                close_session=close_session,
-                handoff_to_user=handoff_to_user,
-                store_document=store_document,
-                timeout_ms=timeout_ms,
+        try:
+            parsed_actions = [PageAction.model_validate(item) for item in (actions or [])]
+            result = await get_runtime().interactor.interact(
+                PageInteractRequest(
+                    url=url,
+                    session_id=session_id,
+                    backend=backend,
+                    actions=parsed_actions,
+                    keep_session=keep_session,
+                    close_session=close_session,
+                    handoff_to_user=handoff_to_user,
+                    store_document=store_document,
+                    timeout_ms=timeout_ms,
+                )
             )
-        )
+        except (ValidationError, ValueError, LookupError, UnsafeUrlError) as error:
+            raise ToolError(f"{type(error).__name__}: {error}") from error
         return result.model_dump(mode="json")
 
     @mcp.tool(description="Close and release an active page interaction session.")

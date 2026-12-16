@@ -11,6 +11,7 @@ from omnisearch.observability import search_failures, search_requests, tracer
 from omnisearch.providers.aliases import normalize_source_ids
 from omnisearch.providers.base import ProviderAdapter, ProviderError
 from omnisearch.services.search_models import (
+    NATIVE_SOURCE_HOSTS,
     MergedSearchResult,
     QuickSearchCommand,
     QuickSearchResponse,
@@ -20,21 +21,26 @@ from omnisearch.services.search_models import (
     _SourceState,
     build_fallback_failure,
     canonical_key,
+    extract_site_hosts,
     inspect_source_health,
     merge_records,
     record_search_attempt,
     record_source_failure,
     recover_from_stale_cache,
     seed_health_states,
+    select_default_sources,
 )
 
 __all__ = [
+    "NATIVE_SOURCE_HOSTS",
     "MergedSearchResult",
     "MultiSourceSearchService",
     "QuickSearchCommand",
     "QuickSearchResponse",
     "SourceFailure",
     "SourceHealth",
+    "extract_site_hosts",
+    "select_default_sources",
 ]
 
 
@@ -95,32 +101,21 @@ class MultiSourceSearchService:
 
     @property
     def configured_sources(self) -> set[str]:
-        return {
-            source_id
-            for source_id, adapter in self._adapters.items()
-            if self._is_configured(adapter)
-        }
+        return {sid for sid, adapter in self._adapters.items() if self._is_configured(adapter)}
 
     @property
     def source_channels(self) -> dict[str, Channel]:
         """Return the channel actually used by each runtime adapter."""
-        return {
-            source_id: adapter.capabilities.channel for source_id, adapter in self._adapters.items()
-        }
+        return {sid: adapter.capabilities.channel for sid, adapter in self._adapters.items()}
 
     @property
     def configured_source_channels(self) -> dict[str, Channel]:
-        return {
-            source_id: channel
-            for source_id, channel in self.source_channels.items()
-            if source_id in self.configured_sources
-        }
+        configured = self.configured_sources
+        return {sid: ch for sid, ch in self.source_channels.items() if sid in configured}
 
     async def aclose(self) -> None:
         closers = [
-            closer()
-            for adapter in self._adapters.values()
-            if callable(closer := getattr(adapter, "aclose", None))
+            c() for a in self._adapters.values() if callable(c := getattr(a, "aclose", None))
         ]
         if closers:
             await asyncio.gather(*closers, return_exceptions=True)
@@ -136,16 +131,29 @@ class MultiSourceSearchService:
         return await asyncio.gather(
             *(
                 inspect_source_health(
-                    adapter,
-                    self._states[adapter.capabilities.source_id],
-                    configured=self._is_configured(adapter),
+                    a, self._states[a.capabilities.source_id], configured=self._is_configured(a)
                 )
-                for adapter in self._adapters.values()
+                for a in self._adapters.values()
             )
         )
 
     async def search(self, command: QuickSearchCommand) -> QuickSearchResponse:
         sources = normalize_source_ids(command.sources)
+        target_hosts = extract_site_hosts(command.query, command.domain)
+        if target_hosts:
+            eligible = [
+                source_id
+                for source_id in sources
+                if (adapter := self._adapters.get(source_id)) is None
+                or adapter.capabilities.supports_domain_filter
+                or any(
+                    host == native_host or host.endswith(f".{native_host}")
+                    for host in target_hosts
+                    for native_host in NATIVE_SOURCE_HOSTS.get(source_id, ())
+                )
+            ]
+            if eligible:
+                sources = eligible
         tasks = [self._search_one(source_id, command) for source_id in sources]
         outcomes = await asyncio.gather(*tasks)
         records: list[SearchResult] = []
@@ -329,19 +337,18 @@ class MultiSourceSearchService:
                 )
                 return records, None
             except TimeoutError:
+                msg = f"source exceeded its {timeout:g}s latency budget"
                 return self._handle_failed_attempt(
-                    source_id, adapter, command, "TIMEOUT",
-                    f"source exceeded its {timeout:g}s latency budget", True, started_at,
+                    source_id, adapter, command, "TIMEOUT", msg, True, started_at
                 )
             except ProviderError as error:
                 return self._handle_failed_attempt(
-                    source_id, adapter, command, error.code,
-                    str(error), error.retryable, started_at,
+                    source_id, adapter, command, error.code, str(error), error.retryable, started_at
                 )
             except Exception as error:  # isolate an adapter bug from other sources
                 return self._handle_failed_attempt(
-                    source_id, adapter, command, "ADAPTER_ERROR",
-                    str(error), False, started_at, recover_stale=False,
+                    source_id, adapter, command, "ADAPTER_ERROR", str(error),
+                    False, started_at, recover_stale=False,
                 )
             finally:
                 if minimum_interval > 0:
@@ -364,23 +371,15 @@ class MultiSourceSearchService:
     ) -> tuple[list[SearchResult], SourceFailure]:
         self._record_failure(source_id, code, retryable, message)
         self._record_attempt(
-            source_id=source_id,
-            adapter_id=adapter.capabilities.adapter_id,
-            channel=adapter.capabilities.channel.value,
-            outcome="failure",
-            command=command,
-            code=code,
-            message=message,
-            retryable=retryable,
+            source_id=source_id, adapter_id=adapter.capabilities.adapter_id,
+            channel=adapter.capabilities.channel.value, outcome="failure", command=command,
+            code=code, message=message, retryable=retryable,
             latency_ms=int((monotonic() - started_at) * 1000),
         )
         search_failures.add(1, {"source.id": source_id, "error.code": code})
         failure = SourceFailure(
-            source_id=source_id,
-            adapter_id=adapter.capabilities.adapter_id,
-            code=code,
-            message=message,
-            retryable=retryable,
+            source_id=source_id, adapter_id=adapter.capabilities.adapter_id,
+            code=code, message=message, retryable=retryable,
         )
         if not recover_stale:
             return [], failure
@@ -394,12 +393,8 @@ class MultiSourceSearchService:
         failure: SourceFailure,
     ) -> tuple[list[SearchResult], SourceFailure]:
         return recover_from_stale_cache(
-            self._stale_fallback_loader,
-            self._attempt_recorder,
-            source_id=source_id,
-            command=command,
-            adapter=adapter,
-            failure=failure,
+            self._stale_fallback_loader, self._attempt_recorder,
+            source_id=source_id, command=command, adapter=adapter, failure=failure,
         )
 
     @staticmethod
