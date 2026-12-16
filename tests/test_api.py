@@ -229,3 +229,30 @@ def test_api_interact_page_and_close_session(tmp_path, monkeypatch) -> None:
         unsafe_map = client.post("/v1/map-site", json={"seed_url": "http://127.0.0.1:8000"})
         assert unsafe_map.status_code == 422
     get_settings.cache_clear()
+
+
+def test_api_search_uses_smart_default_sources_when_omitted(tmp_path, monkeypatch) -> None:
+    from omnisearch.services.search import QuickSearchResponse
+
+    monkeypatch.setenv(
+        "OMNISEARCH_DATABASE_URL", f"sqlite:///{(tmp_path / 'search_api.db').as_posix()}"
+    )
+    from omnisearch.config import get_settings
+
+    get_settings.cache_clear()
+    with TestClient(app) as client:
+        recorded: list[list[str]] = []
+
+        async def fake_search(command):
+            recorded.append(list(command.sources))
+            return QuickSearchResponse(query=command.query, results=[], failures=[])
+
+        monkeypatch.setattr(app.state.search_service, "search", fake_search)
+        omitted = client.post("/v1/search", json={"query": "site:item.jd.com 机械键盘"})
+        assert omitted.status_code == 200
+        explicit = client.post(
+            "/v1/search", json={"query": "site:item.jd.com 机械键盘", "sources": ["arxiv"]}
+        )
+        assert explicit.status_code == 200
+        assert recorded == [["google", "duckduckgo"], ["arxiv"]]
+    get_settings.cache_clear()

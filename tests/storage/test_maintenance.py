@@ -1,4 +1,5 @@
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -301,3 +302,93 @@ def test_maintenance_lru_caps_and_nonempty_legacy_table_safety(tmp_path: Path) -
     assert sorted(p.name for p in archive_dir.iterdir()) == ["run-2.log", "run-3.log"]
     assert "search_sources" in inspect(database.engine).get_table_names()
     database.engine.dispose()
+
+
+def _make_dir_reparse(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_maintenance_protects_nested_patchright_profiles_and_skips_reparse_points(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "patchright_reparse.db"
+    database = Database(f"sqlite:///{db_path.as_posix()}")
+    database.create_schema()
+    profiles_root = tmp_path / "chrome-profile"
+    objects_root = tmp_path / "objects"
+    docs_root = objects_root / "documents"
+    docs_root.mkdir(parents=True)
+
+    now = datetime.now(UTC).timestamp()
+    stale_epoch = now - 10 * 86_400
+
+    # Active 3-level Patchright profiles (outer dir is older than cutoff & beyond LRU cap).
+    active_google = profiles_root / "google" / "g-active" / "patchright"
+    active_google.mkdir(parents=True)
+    os.utime(active_google, (stale_epoch, stale_epoch))
+    os.utime(active_google.parent, (stale_epoch, stale_epoch))
+
+    fresh_child = profiles_root / "google" / "g-fresh-child" / "patchright"
+    fresh_child.mkdir(parents=True)
+    os.utime(fresh_child, (now, now))
+    os.utime(fresh_child.parent, (stale_epoch, stale_epoch))
+
+    old_lru_victim = profiles_root / "google" / "g-older" / "patchright"
+    old_lru_victim.mkdir(parents=True)
+    os.utime(old_lru_victim, (now - 120, now - 120))
+    os.utime(old_lru_victim.parent, (now - 120, now - 120))
+
+    active_acq = profiles_root / "acquisition" / "a-active" / "patchright"
+    active_acq.mkdir(parents=True)
+    os.utime(active_acq, (stale_epoch, stale_epoch))
+    os.utime(active_acq.parent, (stale_epoch, stale_epoch))
+
+    victim_profile_target = tmp_path / "external_profile_victim"
+    victim_profile_target.mkdir()
+    victim_profile_file = victim_profile_target / "keep.txt"
+    victim_profile_file.write_text("keep", encoding="utf-8")
+    junc_profile = profiles_root / "google" / "g-junction"
+    _make_dir_reparse(junc_profile, victim_profile_target)
+
+    victim_obj_target = tmp_path / "external_obj_victim"
+    victim_obj_target.mkdir()
+    victim_obj_file = victim_obj_target / "outside.md"
+    victim_obj_file.write_text("do not delete", encoding="utf-8")
+    junc_docs = docs_root / "ext-link"
+    _make_dir_reparse(junc_docs, victim_obj_target)
+
+    service = RuntimeMaintenanceService(
+        database, profiles_root, object_store_path=objects_root
+    )
+    try:
+        removed_profiles = service.cleanup_stale_chrome_profiles(
+            older_than_hours=72.0,
+            active_profile_dirs={active_google, active_acq},
+            max_profiles_per_source=1,
+            max_acquisition_profiles=0,
+        )
+        removed_objects = service.cleanup_orphan_objects()
+
+        assert removed_profiles == 1
+        assert active_google.exists()
+        assert fresh_child.exists()
+        assert active_acq.exists()
+        assert not old_lru_victim.parent.exists()
+        assert removed_objects == 0
+        assert victim_profile_file.exists()
+        assert victim_obj_file.exists()
+    finally:
+        for link in (junc_profile, junc_docs):
+            if link.exists():
+                if os.name == "nt":
+                    link.rmdir()
+                else:
+                    link.unlink()
+        database.engine.dispose()

@@ -739,6 +739,10 @@ async def test_mcp_fetch_page_and_interact_page_wrap_errors_as_tool_error(
             assert acq_res.is_error is True
             assert "AcquisitionError" in acq_res.content[0].text
 
+            bad_url = await client.call_tool("fetch_page", {"url": "not-a-url"})
+            assert bad_url.is_error is True
+            assert "ValidationError" in bad_url.content[0].text
+
             interact_res = await client.call_tool(
                 "interact_page",
                 {"url": "https://example.com", "actions": [{"type": "click"}]},

@@ -33,13 +33,7 @@ _CHALLENGE_MARKERS = (
 
 class PageAction(StrictModel):
     type: Literal[
-        "click",
-        "fill",
-        "press",
-        "wait_selector",
-        "wait_ms",
-        "scroll",
-        "evaluate_text",
+        "click", "fill", "press", "wait_selector", "wait_ms", "scroll", "evaluate_text"
     ]
     selector: str | None = Field(default=None, max_length=1000)
     value: str | None = Field(default=None, max_length=4000)
@@ -151,6 +145,8 @@ class PageInteractionService:
         headless: bool = True,
         patchright_channel: str = "chrome",
         max_sessions: int = 16,
+        disable_gpu: bool = True,
+        disable_background_downloads: bool = True,
         patchright_runner: Any | None = None,
     ) -> None:
         self.ego_fetcher = ego_fetcher
@@ -159,6 +155,8 @@ class PageInteractionService:
         self.headless = headless
         self.patchright_channel = patchright_channel
         self.max_sessions = max_sessions
+        self.disable_gpu = disable_gpu
+        self.disable_background_downloads = disable_background_downloads
         self._patchright_runner = patchright_runner
         self._sessions: dict[str, InteractSession] = {}
         self._lock: asyncio.Lock | None = None
@@ -413,15 +411,11 @@ class PageInteractionService:
             )
             return payload, session
         return await run_patchright_session(
-            session_id=session_id,
-            existing=existing,
-            chrome_profile_root=self.chrome_profile_root,
-            headless=self.headless,
-            patchright_channel=self.patchright_channel,
-            url=url,
-            actions=actions,
-            timeout_ms=timeout_ms,
-            url_validator=validate_public_url,
+            session_id=session_id, existing=existing, chrome_profile_root=self.chrome_profile_root,
+            headless=self.headless, patchright_channel=self.patchright_channel, url=url,
+            actions=actions, timeout_ms=timeout_ms, url_validator=validate_public_url,
+            disable_gpu=self.disable_gpu,
+            disable_background_downloads=self.disable_background_downloads,
         )
 
     async def close(self, session_id: str) -> bool:

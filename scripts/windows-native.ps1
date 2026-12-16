@@ -61,11 +61,11 @@ function Get-AllServiceDefinitions([string]$McpProfile = "lite") {
         @{
             Name = "rsshub"
             Command = $NodeCommand
-            Arguments = @("dist/index.mjs")
+            Arguments = @((Join-Path $RSSHubRoot "dist\index.mjs"))
             WorkingDirectory = $RSSHubRoot
             Environment = @{ NODE_ENV = "production"; PORT = "1200"; CACHE_TYPE = "memory" }
             Port = 1200
-            Marker = "dist/index.mjs"
+            Marker = (Join-Path $RSSHubRoot "dist\index.mjs")
         }
     )
 }
@@ -99,7 +99,9 @@ function Get-ManagedProcess([hashtable]$Service) {
 
     $CandidateMarkers = @(
         @($Service.Marker, $Service.LegacyCommand) |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            ForEach-Object { @($_, $_.Replace('\', '/')) } |
+            Select-Object -Unique
     )
     $CommandLineMatched = $false
     if ($CandidateMarkers.Count -gt 0) {
@@ -297,16 +299,25 @@ function Resolve-ServiceLeafPid([hashtable]$Service, [int]$FallbackPid) {
         try {
             $TreeIds = Get-ProcessTreeIds $FallbackPid
             $AllProcesses = @(Get-CimInstance Win32_Process)
-            $Candidate = $AllProcesses |
-                Where-Object {
-                    ($TreeIds -contains [int]$_.ProcessId) -and
-                    -not [string]::IsNullOrWhiteSpace($_.CommandLine) -and
-                    $_.CommandLine.IndexOf($Service.Marker, [StringComparison]::OrdinalIgnoreCase) -ge 0
-                } |
-                Sort-Object ProcessId -Descending |
-                Select-Object -First 1
-            if ($null -ne $Candidate) {
-                return [int]$Candidate.ProcessId
+            $Markers = @($Service.Marker, $Service.Marker.Replace('\', '/')) | Select-Object -Unique
+            $Matching = @(
+                $AllProcesses | Where-Object {
+                    $Proc = $_
+                    ($TreeIds -contains [int]$Proc.ProcessId) -and
+                    -not [string]::IsNullOrWhiteSpace($Proc.CommandLine) -and
+                    ($Markers | Where-Object {
+                        $Proc.CommandLine.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                    } | Select-Object -First 1)
+                }
+            )
+            if ($Matching.Count -gt 0) {
+                $ParentIds = @($Matching | ForEach-Object { [int]$_.ParentProcessId })
+                $Leaves = @($Matching | Where-Object { $ParentIds -notcontains [int]$_.ProcessId })
+                $Pool = if ($Leaves.Count -gt 0) { $Leaves } else { $Matching }
+                $Candidate = $Pool | Sort-Object ProcessId -Descending | Select-Object -First 1
+                if ($null -ne $Candidate) {
+                    return [int]$Candidate.ProcessId
+                }
             }
         }
         catch {
@@ -328,9 +339,13 @@ function Get-ServiceProcessIds([hashtable]$Service) {
                 $ParentCim = Get-CimInstance Win32_Process -Filter "ProcessId = $($ManagedCim.ParentProcessId)" -ErrorAction SilentlyContinue
                 if ($null -ne $ParentCim -and
                     -not [string]::IsNullOrWhiteSpace($Service.Marker) -and
-                    -not [string]::IsNullOrWhiteSpace($ParentCim.CommandLine) -and
-                    $ParentCim.CommandLine.IndexOf($Service.Marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    [void]$Ids.Add([int]$ParentCim.ProcessId)
+                    -not [string]::IsNullOrWhiteSpace($ParentCim.CommandLine)) {
+                    foreach ($Variant in @($Service.Marker, $Service.Marker.Replace('\', '/'))) {
+                        if ($ParentCim.CommandLine.IndexOf($Variant, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                            [void]$Ids.Add([int]$ParentCim.ProcessId)
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -339,17 +354,19 @@ function Get-ServiceProcessIds([hashtable]$Service) {
     }
 
     $SearchMarkers = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($Candidate in @($Service.Marker, $Service.LegacyCommand)) {
-        if (-not [string]::IsNullOrWhiteSpace($Candidate)) {
-            $SearchMarkers.Add($Candidate)
-            $Leaf = [IO.Path]::GetFileName($Candidate)
-            if (-not [string]::IsNullOrWhiteSpace($Leaf) -and -not $SearchMarkers.Contains($Leaf)) {
-                $SearchMarkers.Add($Leaf)
+    if (-not [string]::IsNullOrWhiteSpace($Service.Marker)) {
+        foreach ($Variant in @($Service.Marker, $Service.Marker.Replace('\', '/'))) {
+            if (-not [string]::IsNullOrWhiteSpace($Variant) -and -not $SearchMarkers.Contains($Variant)) {
+                $SearchMarkers.Add($Variant)
             }
         }
     }
-    if ($SearchMarkers.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($Service.Command)) {
-        $SearchMarkers.Add($Service.Command)
+    if (-not [string]::IsNullOrWhiteSpace($Service.LegacyCommand)) {
+        $SearchMarkers.Add($Service.LegacyCommand)
+        $Leaf = [IO.Path]::GetFileName($Service.LegacyCommand)
+        if (-not [string]::IsNullOrWhiteSpace($Leaf) -and -not $SearchMarkers.Contains($Leaf)) {
+            $SearchMarkers.Add($Leaf)
+        }
     }
     if ($SearchMarkers.Count -gt 0) {
         try {

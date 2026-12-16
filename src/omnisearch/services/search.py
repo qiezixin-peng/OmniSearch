@@ -27,6 +27,7 @@ from omnisearch.services.search_models import (
     record_search_attempt,
     record_source_failure,
     recover_from_stale_cache,
+    rewrite_query_for_native_source,
     seed_health_states,
     select_default_sources,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "SourceFailure",
     "SourceHealth",
     "extract_site_hosts",
+    "rewrite_query_for_native_source",
     "select_default_sources",
 ]
 
@@ -268,9 +270,14 @@ class MultiSourceSearchService:
         state = self._states[source_id]
         if state.open_until > monotonic():
             return self._circuit_skip_outcome(source_id, adapter, command)
+        query_text = (
+            command.query
+            if adapter.capabilities.supports_domain_filter
+            else rewrite_query_for_native_source(command.query, source_id)
+        )
         request = SearchRequest(
             query_id=uuid4(),
-            query=command.query,
+            query=query_text,
             language=command.language,
             max_results=command.max_results_per_source,
             domain=command.domain,

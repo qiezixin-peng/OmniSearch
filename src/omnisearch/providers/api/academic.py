@@ -189,7 +189,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
         html = await self._get_text(
             "https://arxiv.org/search/",
             params={
-                "query": request.query,
+                "query": self._sanitize_query(request.query),
                 "searchtype": "all",
                 "abstracts": "show",
                 "order": "-announced_date_first",

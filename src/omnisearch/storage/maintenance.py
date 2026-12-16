@@ -35,7 +35,38 @@ def _resolve_file_uri(uri: str | None) -> str | None:
         return None
 
 
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        return bool(callable(is_junction) and is_junction())
+    except OSError:
+        return True
+
+
+def _is_profile_active(resolved: Path, resolved_active: set[Path]) -> bool:
+    return any(
+        active == resolved or active.is_relative_to(resolved)
+        for active in resolved_active
+    )
+
+
+def _profile_effective_mtime(profile_dir: Path) -> float:
+    latest = profile_dir.stat().st_mtime
+    for name in ("patchright", "camoufox", "Default"):
+        child = profile_dir / name
+        try:
+            if not _is_reparse_point(child) and child.exists():
+                latest = max(latest, child.stat().st_mtime)
+        except OSError:
+            continue
+    return latest
+
+
 def _remove_dir_if_stale(path: Path) -> bool:
+    if _is_reparse_point(path):
+        return False
     shutil.rmtree(path, ignore_errors=True)
     return not path.exists()
 
@@ -99,7 +130,11 @@ class RuntimeMaintenanceService:
         max_profiles_per_source: int = 8,
         max_acquisition_profiles: int = 16,
     ) -> int:
-        if not self.chrome_user_data_dir.is_dir():
+        if _is_reparse_point(self.chrome_user_data_dir) or not self.chrome_user_data_dir.is_dir():
+            return 0
+        try:
+            root_resolved = self.chrome_user_data_dir.expanduser().resolve()
+        except OSError:
             return 0
         cutoff_epoch = (datetime.now(UTC) - timedelta(hours=older_than_hours)).timestamp()
         resolved_active = {
@@ -107,7 +142,17 @@ class RuntimeMaintenanceService:
         }
         removed = 0
         for source_dir in self.chrome_user_data_dir.iterdir():
-            if not source_dir.is_dir() or source_dir.name == "default":
+            if (
+                _is_reparse_point(source_dir)
+                or not source_dir.is_dir()
+                or source_dir.name == "default"
+            ):
+                continue
+            try:
+                source_resolved = source_dir.expanduser().resolve()
+            except OSError:
+                continue
+            if not source_resolved.is_relative_to(root_resolved):
                 continue
             cap = (
                 max_acquisition_profiles
@@ -116,12 +161,21 @@ class RuntimeMaintenanceService:
             )
             surviving: list[tuple[float, Path]] = []
             for profile_dir in source_dir.iterdir():
-                if not profile_dir.is_dir() or profile_dir.name == "default":
+                if (
+                    _is_reparse_point(profile_dir)
+                    or not profile_dir.is_dir()
+                    or profile_dir.name == "default"
+                ):
                     continue
-                resolved = profile_dir.expanduser().resolve()
-                is_active = resolved in resolved_active
                 try:
-                    mtime = profile_dir.stat().st_mtime
+                    resolved = profile_dir.expanduser().resolve()
+                except OSError:
+                    continue
+                if not resolved.is_relative_to(root_resolved):
+                    continue
+                is_active = _is_profile_active(resolved, resolved_active)
+                try:
+                    mtime = _profile_effective_mtime(profile_dir)
                 except OSError:
                     continue
                 if not is_active and mtime < cutoff_epoch:
@@ -131,7 +185,11 @@ class RuntimeMaintenanceService:
                 surviving.append((mtime, profile_dir))
             surviving.sort(key=lambda item: item[0], reverse=True)
             for _mtime, overflow_dir in surviving[max(0, cap) :]:
-                if overflow_dir.expanduser().resolve() in resolved_active:
+                try:
+                    overflow_resolved = overflow_dir.expanduser().resolve()
+                except OSError:
+                    continue
+                if _is_profile_active(overflow_resolved, resolved_active):
                     continue
                 if _remove_dir_if_stale(overflow_dir):
                     removed += 1
@@ -145,16 +203,16 @@ class RuntimeMaintenanceService:
         max_archive_files: int = 60,
         max_archive_age_days: int = 14,
     ) -> int:
-        if self.runtime_dir is None:
+        if self.runtime_dir is None or _is_reparse_point(self.runtime_dir):
             return 0
         removed = 0
         now_epoch = datetime.now(UTC).timestamp()
         archive_dir = self.runtime_dir / "logs" / "archive"
-        if archive_dir.is_dir():
+        if not _is_reparse_point(archive_dir) and archive_dir.is_dir():
             archive_cutoff = now_epoch - max_archive_age_days * 86_400
             kept: list[tuple[float, Path]] = []
             for log_file in archive_dir.glob("*.log"):
-                if not log_file.is_file():
+                if _is_reparse_point(log_file) or not log_file.is_file():
                     continue
                 try:
                     mtime = log_file.stat().st_mtime
@@ -172,10 +230,10 @@ class RuntimeMaintenanceService:
                     stale_log.unlink()
                     removed += 1
         processes_dir = self.runtime_dir / "processes"
-        if processes_dir.is_dir():
+        if not _is_reparse_point(processes_dir) and processes_dir.is_dir():
             temp_cutoff = now_epoch - 3600
             for tmp_file in processes_dir.glob("*.tmp"):
-                if not tmp_file.is_file():
+                if _is_reparse_point(tmp_file) or not tmp_file.is_file():
                     continue
                 try:
                     if tmp_file.stat().st_mtime < temp_cutoff:
@@ -225,10 +283,14 @@ class RuntimeMaintenanceService:
         return compacted
 
     def cleanup_orphan_objects(self) -> int:
-        if self.object_store_path is None:
+        if self.object_store_path is None or _is_reparse_point(self.object_store_path):
             return 0
         docs_root = self.object_store_path / "documents"
-        if not docs_root.is_dir():
+        if _is_reparse_point(docs_root) or not docs_root.is_dir():
+            return 0
+        try:
+            docs_resolved = docs_root.expanduser().resolve()
+        except OSError:
             return 0
         with self.database.session_factory() as session:
             uris = session.scalars(
@@ -242,25 +304,41 @@ class RuntimeMaintenanceService:
             if (resolved := _resolve_file_uri(uri)) is not None
         }
         removed = 0
-        for file_path in list(docs_root.rglob("*.md")):
-            if not file_path.is_file():
-                continue
-            try:
-                normalized = os.path.normcase(str(file_path.resolve()))
-            except OSError:
-                continue
-            if normalized in referenced:
-                continue
-            with suppress(OSError):
-                file_path.unlink()
-                removed += 1
-        for directory in sorted(
-            (entry for entry in docs_root.rglob("*") if entry.is_dir()),
-            key=lambda item: len(item.parts),
-            reverse=True,
-        ):
-            with suppress(OSError):
-                directory.rmdir()
+        dir_paths: list[Path] = []
+        for root, dirs, files in os.walk(docs_root, topdown=True, followlinks=False):
+            root_path = Path(root)
+            safe_dirs: list[str] = []
+            for name in dirs:
+                candidate_dir = root_path / name
+                if _is_reparse_point(candidate_dir):
+                    continue
+                with suppress(OSError):
+                    if candidate_dir.resolve().is_relative_to(docs_resolved):
+                        safe_dirs.append(name)
+                        dir_paths.append(candidate_dir)
+            dirs[:] = safe_dirs
+            for fname in files:
+                if not fname.endswith(".md"):
+                    continue
+                file_path = root_path / fname
+                if _is_reparse_point(file_path):
+                    continue
+                try:
+                    resolved_file = file_path.resolve()
+                    if not resolved_file.is_relative_to(docs_resolved):
+                        continue
+                    normalized = os.path.normcase(str(resolved_file))
+                except OSError:
+                    continue
+                if normalized in referenced:
+                    continue
+                with suppress(OSError):
+                    file_path.unlink()
+                    removed += 1
+        for directory in sorted(dir_paths, key=lambda item: len(item.parts), reverse=True):
+            if not _is_reparse_point(directory):
+                with suppress(OSError):
+                    directory.rmdir()
         return removed
 
     def run_once(

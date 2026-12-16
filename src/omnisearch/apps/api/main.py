@@ -36,6 +36,7 @@ from omnisearch.services.search import (
     QuickSearchCommand,
     QuickSearchResponse,
     SourceHealth,
+    select_default_sources,
 )
 from omnisearch.storage.documents import DocumentRepository, StoredDocument
 from omnisearch.storage.repository import ResearchNotFound
@@ -224,6 +225,11 @@ def run_runtime_maintenance(request: Request) -> dict[str, int]:
 async def quick_search(
     command: QuickSearchCommand, service: SearchServiceDep
 ) -> QuickSearchResponse:
+    if "sources" not in command.model_fields_set:
+        selected = select_default_sources(
+            command.query, service.configured_sources, domain=command.domain
+        )
+        command = command.model_copy(update={"sources": selected})
     return await service.search(command)
 
 

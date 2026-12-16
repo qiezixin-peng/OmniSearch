@@ -8,7 +8,7 @@ from urllib.request import url2pathname
 from uuid import UUID, uuid4
 
 from pydantic import Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 
 from omnisearch.domain.models import StrictModel
 from omnisearch.services.acquisition import AcquiredDocument
@@ -290,18 +290,37 @@ class DocumentRepository:
         if not tokens:
             raise ValueError("query must contain at least one searchable term")
         with self.database.session_factory() as session:
+            chunk_text_expr = case(
+                (
+                    func.coalesce(func.length(DocumentVersionRow.text), 0) > 0,
+                    func.substr(
+                        DocumentVersionRow.text,
+                        DocumentChunkRow.start_offset + 1,
+                        DocumentChunkRow.end_offset - DocumentChunkRow.start_offset,
+                    ),
+                ),
+                else_=DocumentChunkRow.text,
+            )
+            lowered_chunk_expr = func.lower(chunk_text_expr)
+            token_score_expr = sum(
+                (case((lowered_chunk_expr.contains(token), 1), else_=0) for token in tokens[1:]),
+                start=case((lowered_chunk_expr.contains(tokens[0]), 1), else_=0),
+            )
             statement = (
-                select(DocumentChunkRow, DocumentVersionRow, DocumentRow)
+                select(
+                    DocumentChunkRow,
+                    chunk_text_expr.label("chunk_text"),
+                    DocumentVersionRow.id,
+                    DocumentRow.id,
+                    DocumentRow.canonical_url,
+                )
                 .join(
                     DocumentVersionRow,
                     DocumentVersionRow.id == DocumentChunkRow.version_id,
                 )
                 .join(DocumentRow, DocumentRow.id == DocumentVersionRow.document_id)
-                .where(
-                    or_(
-                        *(func.lower(DocumentVersionRow.text).contains(token) for token in tokens)
-                    )
-                )
+                .where(or_(*(lowered_chunk_expr.contains(token) for token in tokens)))
+                .order_by(token_score_expr.desc(), DocumentChunkRow.ordinal.asc())
             )
             if research_id is not None:
                 version_ids = select(ResultDocumentRow.version_id).where(
@@ -310,12 +329,8 @@ class DocumentRepository:
                 statement = statement.where(DocumentVersionRow.id.in_(version_ids))
             rows = session.execute(statement.limit(1500)).all()
             matches = []
-            for chunk, version, document in rows:
-                chunk_text = (
-                    version.text[chunk.start_offset : chunk.end_offset]
-                    if version.text
-                    else chunk.text
-                )
+            for chunk, row_chunk_text, version_id, document_id, canonical_url in rows:
+                chunk_text = row_chunk_text or ""
                 lowered = chunk_text.lower()
                 matched = [token for token in tokens if token in lowered]
                 if not matched:
@@ -323,9 +338,9 @@ class DocumentRepository:
                 occurrences = sum(lowered.count(token) for token in matched)
                 matches.append(
                     {
-                        "document_id": document.id,
-                        "version_id": version.id,
-                        "url": document.canonical_url,
+                        "document_id": document_id,
+                        "version_id": version_id,
+                        "url": canonical_url,
                         "ordinal": chunk.ordinal,
                         "start_offset": chunk.start_offset,
                         "end_offset": chunk.end_offset,

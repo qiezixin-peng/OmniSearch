@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from pydantic import Field
 
@@ -31,8 +31,18 @@ NATIVE_SOURCE_HOSTS: dict[str, tuple[str, ...]] = {
     "bluesky": ("bsky.app",),
 }
 
-_SITE_TOKEN_RE = re.compile(r"(?:^|[\s(\"'\[<])site:([^\s\"')\]>]+)", re.IGNORECASE)
+_SITE_TOKEN_RE = re.compile(r"(^|[\s(\"'\[<])site:([^\s\"')\]>]+)", re.IGNORECASE)
 _HOST_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
+_REPO_NATIVE_SOURCES = frozenset({"github", "gitlab", "huggingface"})
+_REPO_STRUCTURAL_SEGMENTS = frozenset({
+    "blob", "tree", "issues", "pull", "pulls", "commits",
+    "releases", "discussions", "main", "master", "head",
+})
+_STRUCTURAL_PATH_SEGMENTS = frozenset({
+    "abs", "pdf", "html", "wiki", "docs", "web", "en-us", "zh-cn",
+    "questions", "tagged", "r", "comments", "watch", "orgs", "topics", "search",
+})
 
 
 def _normalize_host(raw: str) -> str | None:
@@ -44,7 +54,7 @@ def _normalize_host(raw: str) -> str | None:
 
 
 def extract_site_hosts(query: str, domain: str | None = None) -> list[str]:
-    candidates = _SITE_TOKEN_RE.findall(query)
+    candidates = [target for _prefix, target in _SITE_TOKEN_RE.findall(query)]
     if domain:
         candidates.append(domain)
     hosts: list[str] = []
@@ -56,10 +66,7 @@ def extract_site_hosts(query: str, domain: str | None = None) -> list[str]:
 
 
 def select_default_sources(
-    query: str,
-    configured_sources: set[str] | None = None,
-    *,
-    domain: str | None = None,
+    query: str, configured_sources: set[str] | None = None, *, domain: str | None = None
 ) -> list[str]:
     site_hosts = extract_site_hosts(query, domain)
     if site_hosts:
@@ -81,6 +88,66 @@ def select_default_sources(
         filtered = [source_id for source_id in chosen if source_id in configured_sources]
         return filtered or sorted(configured_sources)
     return chosen
+
+
+def _format_repo_segments(segments: list[str], source_id: str) -> str:
+    if (
+        source_id == "huggingface"
+        and len(segments) >= 3
+        and segments[0].casefold() in {"datasets", "spaces"}
+    ):
+        head = f"{segments[1]}/{segments[2]}"
+        tail = segments[3:]
+    elif len(segments) >= 2 and segments[0].casefold() not in {"orgs", "topics", "search"}:
+        head = f"{segments[0]}/{segments[1]}"
+        tail = segments[2:]
+    else:
+        filtered = [s for s in segments if s.casefold() not in _STRUCTURAL_PATH_SEGMENTS]
+        return " ".join(filtered or segments)
+    kept_tail = [
+        seg
+        for seg in tail
+        if seg.casefold() not in _REPO_STRUCTURAL_SEGMENTS and not _COMMIT_SHA_RE.match(seg)
+    ]
+    return " ".join([head, *kept_tail])
+
+
+def rewrite_query_for_native_source(query: str, source_id: str) -> str:
+    if "site:" not in query.casefold():
+        return query
+    native_hosts = NATIVE_SOURCE_HOSTS.get(source_id, ())
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix, raw_target = match.group(1), match.group(2)
+        cleaned = raw_target.strip().strip("\"'()[]<>.,;:")
+        cleaned = re.sub(r"^https?://", "", cleaned, flags=re.IGNORECASE)
+        host_and_path = cleaned.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        raw_host, _, raw_path = host_and_path.partition("/")
+        host = _normalize_host(raw_host)
+        if not host or not any(host == nh or host.endswith(f".{nh}") for nh in native_hosts):
+            return prefix
+        segments = [unquote(seg).strip() for seg in raw_path.split("/") if seg.strip()]
+        segments = [
+            re.sub(r"\.(?:git|pdf|html?)$", "", seg, flags=re.IGNORECASE) for seg in segments
+        ]
+        segments = [seg for seg in segments if seg]
+        if not segments:
+            return prefix
+        if source_id in _REPO_NATIVE_SOURCES:
+            replacement = _format_repo_segments(segments, source_id)
+        else:
+            filtered = [s for s in segments if s.casefold() not in _STRUCTURAL_PATH_SEGMENTS]
+            replacement = " ".join(filtered or segments)
+        return f"{prefix}{replacement}" if replacement else prefix
+
+    collapsed = " ".join(_SITE_TOKEN_RE.sub(_replace, query).split())
+    if collapsed:
+        return collapsed
+    for host in extract_site_hosts(query):
+        parts = host.split(".")
+        if len(parts) >= 2:
+            return parts[-2]
+    return query.strip()
 
 
 @dataclass
@@ -182,12 +249,8 @@ def merge_records(records: list[SearchResult]) -> list[MergedSearchResult]:
             order.append(key)
         buckets[key].append(record)
     return [
-        MergedSearchResult(
-            canonical_key=key,
-            primary=buckets[key][0],
-            occurrences=buckets[key],
-        )
-        for key in order
+        MergedSearchResult(canonical_key=k, primary=buckets[k][0], occurrences=buckets[k])
+        for k in order
     ]
 
 
@@ -197,8 +260,7 @@ def build_fallback_failure(
     reasons: list[str] = []
     for record in records:
         payload = record.raw_payload
-        api_reason = payload.get("api_fallback_reason")
-        if api_reason:
+        if api_reason := payload.get("api_fallback_reason"):
             reasons.append(f"API fallback reason: {api_reason}")
         if payload.get("fallback_used"):
             failed_attempts = [str(item) for item in payload.get("failed_attempts", [])]
@@ -206,18 +268,15 @@ def build_fallback_failure(
             if not failed_attempts:
                 fallback_path = payload.get("fallback_path", "fallback")
                 failure_code = (
-                    payload.get("scholar_failure_code")
-                    or payload.get("api_failure_code")
-                    or payload.get("live_failure_code")
-                    or "PRIMARY_UNAVAILABLE"
+                    payload.get("scholar_failure_code") or payload.get("api_failure_code")
+                    or payload.get("live_failure_code") or "PRIMARY_UNAVAILABLE"
                 )
                 reasons.append(f"{fallback_path}: {failure_code}")
     unique = list(dict.fromkeys(reasons))
     if not unique:
         return None
     return SourceFailure(
-        source_id=adapter.capabilities.source_id,
-        adapter_id=adapter.capabilities.adapter_id,
+        source_id=adapter.capabilities.source_id, adapter_id=adapter.capabilities.adapter_id,
         code="FALLBACK_USED",
         message="primary path failed before recovery: " + "; ".join(unique[:10]),
         retryable=True,
@@ -242,23 +301,13 @@ def record_search_attempt(
         return
     query_hash = hashlib.sha256(command.query.encode("utf-8")).hexdigest()
     try:
-        recorder(
-            {
-                "occurred_at": datetime.now(UTC),
-                "source_id": source_id,
-                "adapter_id": adapter_id,
-                "channel": channel,
-                "outcome": outcome,
-                "code": code,
-                "message": message[:4000] if message else None,
-                "retryable": retryable,
-                "latency_ms": max(0, latency_ms),
-                "result_count": max(0, result_count),
-                "query_hash": query_hash,
-                "query_language": command.language,
-                "process_id": os.getpid(),
-            }
-        )
+        recorder({
+            "occurred_at": datetime.now(UTC), "source_id": source_id, "adapter_id": adapter_id,
+            "channel": channel, "outcome": outcome, "code": code,
+            "message": message[:4000] if message else None, "retryable": retryable,
+            "latency_ms": max(0, latency_ms), "result_count": max(0, result_count),
+            "query_hash": query_hash, "query_language": command.language, "process_id": os.getpid(),
+        })
     except Exception:
         return
 
@@ -325,10 +374,7 @@ def seed_health_states(
 
 
 async def inspect_source_health(
-    adapter: ProviderAdapter,
-    state: _SourceState,
-    *,
-    configured: bool,
+    adapter: ProviderAdapter, state: _SourceState, *, configured: bool
 ) -> SourceHealth:
     circuit_open = state.open_until > monotonic()
     check_ok = False
@@ -340,27 +386,17 @@ async def inspect_source_health(
             check_ok = False
     healthy = configured and not circuit_open and check_ok
     status = (
-        "not_configured"
-        if not configured
-        else "circuit_open"
-        if circuit_open
-        else "degraded"
-        if state.consecutive_failures
-        else "healthy"
-        if healthy
+        "not_configured" if not configured
+        else "circuit_open" if circuit_open
+        else "degraded" if state.consecutive_failures
+        else "healthy" if healthy
         else "unreachable"
     )
     return SourceHealth(
-        source_id=adapter.capabilities.source_id,
-        adapter_id=adapter.capabilities.adapter_id,
-        configured=configured,
-        healthy=healthy,
-        status=status,
-        circuit_open=circuit_open,
-        consecutive_failures=state.consecutive_failures,
-        last_failure_code=state.last_failure_code,
-        last_error=state.last_error,
-        last_success_at=state.last_success_at,
+        source_id=adapter.capabilities.source_id, adapter_id=adapter.capabilities.adapter_id,
+        configured=configured, healthy=healthy, status=status, circuit_open=circuit_open,
+        consecutive_failures=state.consecutive_failures, last_failure_code=state.last_failure_code,
+        last_error=state.last_error, last_success_at=state.last_success_at,
         last_failure_at=state.last_failure_at,
     )
 
@@ -390,9 +426,7 @@ def recover_from_stale_cache(
             "live_failure_message": failure.message,
         }
     recovered = SourceFailure(
-        source_id=source_id,
-        adapter_id=adapter.capabilities.adapter_id,
-        code="STALE_CACHE_USED",
+        source_id=source_id, adapter_id=adapter.capabilities.adapter_id, code="STALE_CACHE_USED",
         message=(
             f"live path failed ({failure.code}); reused recent persisted results "
             "for the exact query and source"
@@ -400,15 +434,8 @@ def recover_from_stale_cache(
         retryable=True,
     )
     record_search_attempt(
-        recorder,
-        source_id=source_id,
-        adapter_id=adapter.capabilities.adapter_id,
-        channel=adapter.capabilities.channel.value,
-        outcome="recovered",
-        command=command,
-        code=recovered.code,
-        message=recovered.message,
-        retryable=True,
-        result_count=len(records),
+        recorder, source_id=source_id, adapter_id=adapter.capabilities.adapter_id,
+        channel=adapter.capabilities.channel.value, outcome="recovered", command=command,
+        code=recovered.code, message=recovered.message, retryable=True, result_count=len(records),
     )
     return records, recovered

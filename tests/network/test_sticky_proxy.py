@@ -1,3 +1,5 @@
+import os
+import subprocess
 from pathlib import Path
 from time import time
 
@@ -442,3 +444,44 @@ def test_dedup_wraps_cross_region_failover_and_log_rotation(
     mgr._start()
     assert (mgr.runtime_dir / "mihomo.prev.log").stat().st_size == 1_048_577
     assert log_path.stat().st_size == 0
+
+
+def test_provider_inventory_and_sync_block_path_escape_and_reparse(tmp_path: Path) -> None:
+    from omnisearch.network.sticky_proxy_config import inject_dedicated_egress, sync_asset_dir
+
+    outside = tmp_path / "outside.yaml"
+    outside.write_text(
+        "proxies:\n- {name: 'EscapeNode', type: ss, server: 10.9.9.9, port: 9999}\n",
+        encoding="utf-8",
+    )
+    clash = tmp_path / "clash"
+    (clash / "ruleset").mkdir(parents=True)
+    cfg = {
+        "proxies": [
+            {"name": "[HEALTHY:evil] EscapeNode", "type": "ss", "server": "10.9.9.9", "port": 9999}
+        ],
+        "proxy-providers": {"evil": {"type": "file", "path": "../outside.yaml"}},
+    }
+    assert inject_dedicated_egress(cfg, clash_config_dir=clash)
+    assert cfg["proxy-groups"][0]["proxies"] == ["[HEALTHY:evil] EscapeNode"]
+
+    ext_rules = tmp_path / "ext_rules"
+    ext_rules.mkdir()
+    (ext_rules / "secret.yaml").write_text("payload: []\n", encoding="utf-8")
+    link = clash / "ruleset" / "ext"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(ext_rules)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        link.symlink_to(ext_rules, target_is_directory=True)
+    try:
+        sync_asset_dir(clash, tmp_path / "rt", "ruleset")
+        assert not (tmp_path / "rt" / "ruleset" / "ext").exists()
+    finally:
+        if os.name == "nt":
+            link.rmdir()
+        else:
+            link.unlink()

@@ -583,12 +583,14 @@ async def test_x_api_falls_back_to_browser_when_credits_are_depleted() -> None:
 @pytest.mark.asyncio
 async def test_arxiv_sanitizes_query_maps_html_size_and_handles_index_timeout() -> None:
     seen_api_queries: list[str] = []
+    seen_html_queries: list[str] = []
     seen_html_sizes: list[str] = []
 
     async def arxiv_handler(incoming: httpx.Request) -> httpx.Response:
         if incoming.url.host == "export.arxiv.org":
             seen_api_queries.append(incoming.url.params["search_query"])
             return httpx.Response(429, text="rate limited")
+        seen_html_queries.append(incoming.url.params["query"])
         seen_html_sizes.append(incoming.url.params["size"])
         html = (
             '<ol><li class="arxiv-result">'
@@ -625,6 +627,7 @@ async def test_arxiv_sanitizes_query_maps_html_size_and_handles_index_timeout() 
         _ = [item async for item in adapter.search(large_req)]
 
     assert seen_api_queries == ["all:audio watermark", "all:audio watermark"]
+    assert seen_html_queries == ["audio watermark", "audio watermark"]
     assert seen_html_sizes == ["25", "50"]
     assert small[0].external_identifiers["arxiv"] == "2401.17264"
 

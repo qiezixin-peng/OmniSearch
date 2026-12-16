@@ -15,18 +15,14 @@ import yaml
 
 DEDICATED_SELECTOR = "OmniSearch-Egress"
 BLOCKED_NODE_LABELS = ("官网", "流量", "剩余", "到期", "重置", "套餐")
-META_PROXY_TYPES = frozenset(
-    {
-        "Selector", "Select", "URLTest", "UrlTest", "Fallback",
-        "LoadBalance", "Direct", "Reject", "Compatible",
-    }
-)
-META_PROXY_TYPE_NAMES = frozenset(
-    {
-        "selector", "select", "urltest", "url-test", "fallback",
-        "loadbalance", "load-balance", "direct", "reject", "compatible",
-    }
-)
+META_PROXY_TYPES = frozenset({
+    "Selector", "Select", "URLTest", "UrlTest", "Fallback",
+    "LoadBalance", "Direct", "Reject", "Compatible",
+})
+META_PROXY_TYPE_NAMES = frozenset({
+    "selector", "select", "urltest", "url-test", "fallback",
+    "loadbalance", "load-balance", "direct", "reject", "compatible",
+})
 _DIRECT_DNS_SERVERS = ("223.5.5.5", "119.29.29.29")
 _CONFLICTING_LISTENER_KEYS = (
     "port", "socks-port", "redir-port", "tproxy-port",
@@ -77,6 +73,18 @@ def _proxy_endpoint(item: Any) -> tuple[str, int] | None:
         return None
 
 
+def _is_reparse(path: Path) -> bool:
+    try:
+        fn = getattr(path, "is_junction", None)
+        return path.is_symlink() or bool(callable(fn) and fn())
+    except OSError:
+        return True
+
+
+def _ignore_reparse(src: str, names: list[str]) -> list[str]:
+    return [name for name in names if _is_reparse(Path(src) / name)]
+
+
 def _collect_provider_inventory(
     clash_config_dir: Path | None,
     raw_providers: Any,
@@ -84,19 +92,31 @@ def _collect_provider_inventory(
 ) -> tuple[set[tuple[str, int]], set[str]]:
     endpoints: set[tuple[str, int]] = set()
     canonical_names: set[str] = set()
-    if clash_config_dir is None or not provider_names:
+    if clash_config_dir is None or not provider_names or _is_reparse(clash_config_dir):
+        return endpoints, canonical_names
+    try:
+        base_dir = clash_config_dir.resolve()
+    except OSError:
         return endpoints, canonical_names
     files: list[Path] = []
     providers_dir = clash_config_dir / "proxy_providers"
-    if providers_dir.is_dir():
-        files.extend(sorted(providers_dir.glob("*.yaml")))
-        files.extend(sorted(providers_dir.glob("*.yml")))
+    if not _is_reparse(providers_dir) and providers_dir.is_dir():
+        for ext in ("*.yaml", "*.yml"):
+            for p in sorted(providers_dir.glob(ext)):
+                with suppress(OSError):
+                    if not _is_reparse(p) and p.resolve().is_relative_to(base_dir):
+                        files.append(p)
     if isinstance(raw_providers, dict):
         for meta in raw_providers.values():
-            if isinstance(meta, dict) and isinstance(meta.get("path"), str):
-                candidate = (clash_config_dir / meta["path"]).resolve()
-                if candidate.is_file() and candidate not in files:
-                    files.append(candidate)
+            if not (isinstance(meta, dict) and isinstance(meta.get("path"), str)):
+                continue
+            raw_path = clash_config_dir / meta["path"]
+            if _is_reparse(raw_path):
+                continue
+            with suppress(OSError):
+                cand = raw_path.resolve()
+                if cand.is_relative_to(base_dir) and cand.is_file() and cand not in files:
+                    files.append(cand)
     for path in files:
         doc = None
         with suppress(OSError, yaml.YAMLError):
@@ -235,12 +255,11 @@ def sanitize_dns_config(config: dict[str, Any]) -> None:
 
 
 def sync_asset_dir(clash_config_dir: Path, runtime_dir: Path, dirname: str) -> None:
-    source_dir = clash_config_dir / dirname
-    target_dir = runtime_dir / dirname
-    if not source_dir.is_dir():
+    source_dir, target_dir = clash_config_dir / dirname, runtime_dir / dirname
+    if _is_reparse(source_dir) or not source_dir.is_dir():
         return
     target_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source_dir, target_dir, dirs_exist_ok=True)
+    shutil.copytree(source_dir, target_dir, dirs_exist_ok=True, ignore=_ignore_reparse)
 
 
 def prepare_runtime_config(
@@ -257,16 +276,10 @@ def prepare_runtime_config(
         raise unavailable_error("the Clash Verge configuration is invalid")
     for key in _CONFLICTING_LISTENER_KEYS:
         config.pop(key, None)
-    config.update(
-        {
-            "mixed-port": proxy_port,
-            "external-controller": f"127.0.0.1:{controller_port}",
-            "secret": "",
-            "allow-lan": False,
-            "bind-address": "127.0.0.1",
-            "log-level": "warning",
-        }
-    )
+    config.update({
+        "mixed-port": proxy_port, "external-controller": f"127.0.0.1:{controller_port}",
+        "secret": "", "allow-lan": False, "bind-address": "127.0.0.1", "log-level": "warning",
+    })
     tun = config.get("tun")
     if isinstance(tun, dict):
         tun["enable"] = False
@@ -278,17 +291,14 @@ def prepare_runtime_config(
     if "rule-providers" in config:
         sync_asset_dir(clash_config_dir, runtime_dir, "ruleset")
     target = runtime_dir / "config.yaml"
-    target.write_text(
-        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
-        encoding="utf-8",
-    )
+    target.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8")
     cache = clash_config_dir / "cache.db"
-    if cache.is_file():
+    if not _is_reparse(cache) and cache.is_file():
         shutil.copy2(cache, runtime_dir / "cache.db")
     for name in _GEO_DATA_FILES:
         source_data = clash_config_dir / name
         target_data = runtime_dir / name
-        if source_data.is_file() and not target_data.exists():
+        if not _is_reparse(source_data) and source_data.is_file() and not target_data.exists():
             try:
                 os.link(source_data, target_data)
             except OSError:
@@ -369,11 +379,7 @@ def count_quarantined_routes(runtime_dir: Path) -> int:
         if not isinstance(entries, dict):
             continue
         for name, expires_at in entries.items():
-            if (
-                isinstance(name, str)
-                and isinstance(expires_at, (int, float))
-                and expires_at > now
-            ):
+            if isinstance(name, str) and isinstance(expires_at, (int, float)) and expires_at > now:
                 active_routes.add(canonical_route_key(name))
     return len(active_routes)
 
@@ -391,9 +397,7 @@ def record_quarantined_route(
         active = {
             name: float(expires_at)
             for name, expires_at in entries.items()
-            if isinstance(name, str)
-            and isinstance(expires_at, (int, float))
-            and expires_at > now
+            if isinstance(name, str) and isinstance(expires_at, (int, float)) and expires_at > now
         }
         if active:
             cleaned[key] = active

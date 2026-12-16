@@ -11,6 +11,7 @@ from omnisearch.services.search import (
     MultiSourceSearchService,
     QuickSearchCommand,
     extract_site_hosts,
+    rewrite_query_for_native_source,
     select_default_sources,
 )
 
@@ -608,3 +609,67 @@ async def test_search_skips_domain_ineligible_sources_when_site_present() -> Non
 
     await service.search(QuickSearchCommand(query="site:item.jd.com keyboard", sources=["arxiv"]))
     assert arxiv.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_rewrite_query_for_native_source_and_service_rewriting() -> None:
+    assert (
+        rewrite_query_for_native_source("site:github.com/astral-sh/ruff", "github")
+        == "astral-sh/ruff"
+    )
+    assert (
+        rewrite_query_for_native_source("site:github.com/astral-sh/ruff/issues linter", "github")
+        == "astral-sh/ruff linter"
+    )
+    assert (
+        rewrite_query_for_native_source(
+            "site:huggingface.co/datasets/mozilla-foundation/common_voice_17_0",
+            "huggingface",
+        )
+        == "mozilla-foundation/common_voice_17_0"
+    )
+    assert (
+        rewrite_query_for_native_source("site:arxiv.org/pdf/1706.03762.pdf", "arxiv")
+        == "1706.03762"
+    )
+    assert (
+        rewrite_query_for_native_source(
+            "site:developer.mozilla.org/en-US/docs/Web/API/Fetch_API", "mdn"
+        )
+        == "API Fetch_API"
+    )
+    assert rewrite_query_for_native_source("site:github.com", "github") == "github"
+
+    seen_queries: dict[str, list[str]] = {"google": [], "github": []}
+
+    class RecordingBrowser(FakeBrowserAdapter):
+        @property
+        def capabilities(self) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                source_id=self.source_id,
+                adapter_id=f"{self.source_id}_browser",
+                category=SourceCategory.WEB,
+                channel=Channel.BROWSER,
+                supports_domain_filter=True,
+            )
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            seen_queries[self.source_id].append(request.query)
+            yield paper(self.source_id, f"https://github.com/astral-sh/ruff#{self.source_id}")
+
+    class RecordingApi(FakeAdapter):
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            seen_queries[self.source_id].append(request.query)
+            yield paper(self.source_id, f"https://github.com/astral-sh/ruff#{self.source_id}")
+
+    service = MultiSourceSearchService(
+        [RecordingBrowser("google"), RecordingApi("github"), RecordingApi("arxiv")]
+    )
+    await service.search(
+        QuickSearchCommand(
+            query="site:github.com/astral-sh/ruff",
+            sources=["google", "github", "arxiv"],
+        )
+    )
+    assert seen_queries["google"] == ["site:github.com/astral-sh/ruff"]
+    assert seen_queries["github"] == ["astral-sh/ruff"]

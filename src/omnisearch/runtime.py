@@ -241,6 +241,8 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         settings.chrome_user_data_dir,
         headless=settings.browser_headless,
         patchright_channel=settings.patchright_channel,
+        disable_gpu=settings.browser_disable_gpu,
+        disable_background_downloads=settings.browser_disable_background_downloads,
     )
     github_token = settings.github_token.get_secret_value() if settings.github_token else None
     brave_key = (

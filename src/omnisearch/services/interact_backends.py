@@ -8,19 +8,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from omnisearch.fetchers.scrapling_options import BLOAT_PREVENTION_CHROMIUM_FLAGS
 from omnisearch.security import UnsafeUrlError
 
 _SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
-_WINDOWS_RESERVED_NAMES = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
+})
 UrlValidator = Callable[[str], Awaitable[None]]
 
 
@@ -203,6 +198,8 @@ async def run_patchright_session(
     actions: list[dict[str, Any]],
     timeout_ms: int,
     url_validator: UrlValidator,
+    disable_gpu: bool = True,
+    disable_background_downloads: bool = True,
     playwright_factory: Any | None = None,
 ) -> tuple[dict[str, Any], InteractSession]:
     """Execute actions in an isolated Patchright context with live SSRF interception."""
@@ -220,13 +217,10 @@ async def run_patchright_session(
         playwright = await manager.__aenter__()
         context = None
         try:
-            launch_args = [
-                "--disable-component-update",
-                "--disable-background-networking",
-                "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,Translate",
-                "--disk-cache-size=33554432",
-            ]
-            if headless:
+            launch_args = (
+                list(BLOAT_PREVENTION_CHROMIUM_FLAGS) if disable_background_downloads else []
+            )
+            if disable_gpu:
                 launch_args.extend(["--disable-gpu", "--disable-software-rasterizer"])
             context = await playwright.chromium.launch_persistent_context(
                 str(profile_dir),

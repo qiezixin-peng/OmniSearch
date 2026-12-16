@@ -263,6 +263,8 @@ async def fetch_page(
     solve_cloudflare: bool = True,
     respect_robots_txt: bool = True,
 ) -> dict[str, Any]:
+    from pydantic import ValidationError
+
     from omnisearch.fetchers import FetchPolicyError
     from omnisearch.security import UnsafeUrlError
     from omnisearch.services.acquisition import AcquisitionError, AcquisitionRequest
@@ -275,7 +277,7 @@ async def fetch_page(
                 solve_cloudflare=solve_cloudflare, respect_robots_txt=respect_robots_txt,
             )
         )
-    except (FetchPolicyError, AcquisitionError, UnsafeUrlError) as error:
+    except (ValidationError, FetchPolicyError, AcquisitionError, UnsafeUrlError) as error:
         raise ToolError(f"{type(error).__name__}: {error}") from error
     stored = engine.documents.store(document)
     return {"document": document.model_dump(mode="json"), "stored": stored.model_dump(mode="json")}
