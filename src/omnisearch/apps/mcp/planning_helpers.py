@@ -223,11 +223,7 @@ def build_research_result_payload(
 
 
 async def fetch_urls_batch(
-    engine: OmniRuntime,
-    urls: list[str],
-    *,
-    use_browser_fallback: bool,
-    solve_cloudflare: bool,
+    engine: OmniRuntime, urls: list[str], *, use_browser_fallback: bool, solve_cloudflare: bool
 ) -> list[dict[str, Any]]:
     from omnisearch.services.acquisition import AcquisitionRequest
 
@@ -240,8 +236,7 @@ async def fetch_urls_batch(
             try:
                 document = await engine.acquisition.fetch(
                     AcquisitionRequest(
-                        url=url,
-                        use_browser_fallback=use_browser_fallback,
+                        url=url, use_browser_fallback=use_browser_fallback,
                         solve_cloudflare=solve_cloudflare,
                     )
                 )
@@ -290,19 +285,19 @@ async def run_search_batch(
     max_results_per_source: int,
 ) -> list[dict[str, Any]]:
     from omnisearch.services.search import QuickSearchCommand
+    from omnisearch.services.search_models import select_default_sources
 
     if not 1 <= len(queries) <= 50:
         raise ValueError("queries must contain between 1 and 50 items")
-    selected = sources or ["google", "duckduckgo", "github", "arxiv", "crossref", "openalex"]
+    configured = engine.search.configured_sources if sources is None else None
     semaphore = asyncio.Semaphore(6)
 
     async def run_query(query: str) -> dict[str, Any]:
         async with semaphore:
+            selected = select_default_sources(query, configured) if sources is None else sources
             response = await engine.search.search(
                 QuickSearchCommand(
-                    query=query,
-                    sources=selected,
-                    language=language,
+                    query=query, sources=selected, language=language,
                     max_results_per_source=max_results_per_source,
                 )
             )
@@ -377,29 +372,18 @@ async def start_research_task(
     if (sub_questions is None) != (queries is None):
         raise ValueError("provide both sub_questions and queries, or neither")
     budget = ResearchBudget(
-        max_rounds=max_rounds,
-        max_queries=max_queries,
-        max_pages_to_fetch=max_pages_to_fetch,
+        max_rounds=max_rounds, max_queries=max_queries, max_pages_to_fetch=max_pages_to_fetch
     )
     if sub_questions is not None and queries is not None:
         plan = _build_agent_plan(
-            engine,
-            question,
-            original_language,
-            budget,
-            sub_questions,
-            queries,
+            engine, question, original_language, budget, sub_questions, queries
         )
         planning_mode = "agent_supplied"
     else:
         plan = await engine.research.planner.plan_async(question, budget)
         planning_mode = "heuristic_fallback"
     task = engine.coordinator.create(
-        ResearchCreate(
-            question=question,
-            original_language=original_language,
-            budget=budget,
-        )
+        ResearchCreate(question=question, original_language=original_language, budget=budget)
     )
     engine.repository.apply_plan(task.id, plan)
     job_id = engine.jobs.enqueue(

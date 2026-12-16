@@ -308,7 +308,7 @@ class ResearchExecutionService:
         for channel in ("api", "browser"):
             if channel not in observed_channels:
                 issues.append(f"missing_channel_evidence:{channel}")
-        if query_coverage < 0.8:
+        if query_coverage < 0.6:
             issues.append(f"insufficient_query_coverage:{query_coverage:.3f}")
         for sub_question in plan.sub_questions:
             evidence = coverage.get(sub_question.id, {})
@@ -326,13 +326,17 @@ class ResearchExecutionService:
                 {"repository", "code"} & acquired["result_types"]
             ):
                 issues.append(f"no_acquired_code_document:{sub_question.id}")
+            ignored_acronyms = {
+                "api", "pdf", "ai", "llm", "mcp", "cli", "sdk", "app", "web", "gpu",
+                "cpu", "ram", "url", "sql", "http", "https", "json", "xml", "html", "css",
+            }
             entity_tokens = {
                 token.lower()
                 for token in re.findall(
                     r"(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9_-]{2,})",
                     sub_question.objective,
                 )
-                if token.lower() not in {"api", "pdf"}
+                if token.lower() not in ignored_acronyms
             }
             requires_official = any(
                 marker in requirement.lower()

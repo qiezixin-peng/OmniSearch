@@ -178,3 +178,21 @@ def test_ensure_dual_channel_supports_documentation_category() -> None:
     assert any(
         "official documentation reference" in query.query for query in updated.queries
     )
+
+
+def test_non_academic_questions_do_not_force_academic_sub_questions() -> None:
+    planner = SearchPlanner(build_default_registry())
+
+    web_plan = planner.plan("北京周末去哪里买咖啡豆比较划算")
+    web_categories = set().union(*(question.categories for question in web_plan.sub_questions))
+    web_sources = {source for query in web_plan.queries for source in query.sources}
+    assert SourceCategory.ACADEMIC not in web_categories
+    assert not ({"arxiv", "crossref", "openalex"} & web_sources)
+
+    code_plan = planner.plan("FastAPI middleware configuration on GitHub")
+    code_categories = set().union(*(question.categories for question in code_plan.sub_questions))
+    code_sources = {source for query in code_plan.queries for source in query.sources}
+    assert SourceCategory.CODE in code_categories
+    assert SourceCategory.ACADEMIC not in code_categories
+    assert "github" in code_sources
+    assert not ({"arxiv", "crossref", "openalex"} & code_sources)

@@ -11,9 +11,76 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from pydantic import Field
 
-from omnisearch.domain.enums import Channel
+from omnisearch.core.query.heuristic import HeuristicQueryAnalyzer
+from omnisearch.domain.enums import Channel, SourceCategory
 from omnisearch.domain.models import SearchResult, StrictModel
 from omnisearch.providers.base import ProviderAdapter
+
+NATIVE_SOURCE_HOSTS: dict[str, tuple[str, ...]] = {
+    "github": ("github.com",),
+    "gitlab": ("gitlab.com",),
+    "arxiv": ("arxiv.org",),
+    "wikipedia": ("wikipedia.org",),
+    "mdn": ("developer.mozilla.org",),
+    "huggingface": ("huggingface.co",),
+    "hacker_news": ("news.ycombinator.com",),
+    "stack_exchange": ("stackoverflow.com", "stackexchange.com"),
+    "reddit": ("reddit.com",),
+    "youtube": ("youtube.com", "youtu.be"),
+    "x": ("x.com", "twitter.com"),
+    "bluesky": ("bsky.app",),
+}
+
+_SITE_TOKEN_RE = re.compile(r"(?:^|[\s(\"'\[<])site:([^\s\"')\]>]+)", re.IGNORECASE)
+_HOST_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
+
+
+def _normalize_host(raw: str) -> str | None:
+    cleaned = raw.strip().strip("\"'()[]<>.,;:")
+    cleaned = re.sub(r"^https?://", "", cleaned, flags=re.IGNORECASE)
+    host = re.split(r"[/?#]", cleaned, maxsplit=1)[0].split(":", maxsplit=1)[0]
+    host = host.lower().lstrip("*.").rstrip(".")
+    return host if _HOST_RE.match(host) else None
+
+
+def extract_site_hosts(query: str, domain: str | None = None) -> list[str]:
+    candidates = _SITE_TOKEN_RE.findall(query)
+    if domain:
+        candidates.append(domain)
+    hosts: list[str] = []
+    for raw in candidates:
+        host = _normalize_host(raw)
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def select_default_sources(
+    query: str,
+    configured_sources: set[str] | None = None,
+    *,
+    domain: str | None = None,
+) -> list[str]:
+    site_hosts = extract_site_hosts(query, domain)
+    if site_hosts:
+        native_matches = [
+            source_id
+            for source_id, hosts in NATIVE_SOURCE_HOSTS.items()
+            if any(h == nh or h.endswith(f".{nh}") for h in site_hosts for nh in hosts)
+        ]
+        chosen = list(dict.fromkeys([*native_matches, "google", "duckduckgo"]))
+    else:
+        chosen = ["google", "duckduckgo"]
+        analyzer = HeuristicQueryAnalyzer()
+        cats = analyzer.categories(query)
+        if analyzer.needs_code_sources(query) or SourceCategory.CODE in cats:
+            chosen.append("github")
+        if analyzer.needs_academic_sources(query):
+            chosen.extend(["openalex", "crossref", "arxiv"])
+    if configured_sources:
+        filtered = [source_id for source_id in chosen if source_id in configured_sources]
+        return filtered or sorted(configured_sources)
+    return chosen
 
 
 @dataclass
