@@ -2,6 +2,7 @@ import httpx
 import pytest
 
 from omnisearch.providers.api.base import HttpProvider
+from omnisearch.providers.base import ProviderError
 
 
 @pytest.mark.asyncio
@@ -61,4 +62,25 @@ async def test_http_provider_retries_via_fallback_proxy_on_network_error(monkeyp
     assert len(fallback_kwargs) == 1
     assert fallback_kwargs[0]["proxy"] == "http://127.0.0.1:17897"
     assert fallback_kwargs[0]["trust_env"] is False
+    assert fallback_kwargs[0]["timeout"] == 8.0
     await primary_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_provider_fast_fails_on_long_retry_after() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(429, headers={"Retry-After": "30"}, request=request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = HttpProvider(client=client, max_attempts=3, max_retry_after_seconds=3.0)
+
+    with pytest.raises(ProviderError) as raised:
+        await provider._get_json("https://example.test/search")
+
+    assert raised.value.code == "RATE_LIMITED"
+    assert calls == 1
+    await client.aclose()

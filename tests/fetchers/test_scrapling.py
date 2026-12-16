@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from omnisearch.fetchers import FetchMode, FetchPolicyError, FetchRequest, ScraplingFetcher
+from omnisearch.fetchers.scrapling_options import BLOAT_PREVENTION_CHROMIUM_FLAGS
 
 
 @dataclass
@@ -345,4 +346,91 @@ async def test_scrapling_active_idle_reaper_closes_session_without_new_requests(
     await asyncio.sleep(0.2)
     assert closed == 1
 
+    await fetcher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scrapling_forwards_load_dom_and_blocked_domains_only_when_set(tmp_path) -> None:
+    captured: list[dict] = []
+
+    async def fake_chrome(url: str, **kwargs):
+        return captured.append(kwargs) or FakeResponse(url=url, headers={})
+
+    class PoolSession:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def start(self) -> None:
+            pass
+
+        async def fetch(self, url: str, **kwargs):
+            return captured.append(kwargs) or FakeResponse(url=url, headers={})
+
+        async def close(self) -> None:
+            pass
+
+    base = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        retries=0,
+    )
+    custom = base.model_copy(update={"load_dom": False, "blocked_domains": ("apis.google.com",)})
+    fetcher = ScraplingFetcher(chrome_fetch=fake_chrome)
+    await fetcher.fetch(base)
+    await fetcher.fetch(custom)
+    pooled = ScraplingFetcher(chrome_session_factory=PoolSession)
+    await pooled.fetch(custom)
+    dom = {"apis.google.com"}
+    assert "load_dom" not in captured[0] and "blocked_domains" not in captured[0]
+    assert captured[1]["load_dom"] is False and captured[1]["blocked_domains"] == dom
+    assert captured[2]["load_dom"] is False and captured[2]["blocked_domains"] == dom
+    await pooled.aclose()
+
+
+@pytest.mark.asyncio
+async def test_scrapling_bloat_flags_opt_in_and_timeout_reuses_alive_session(tmp_path) -> None:
+    state = {"started": 0, "closed": 0, "pages": 0, "fail": True}
+    created: list = []
+
+    class Session:
+        def __init__(self, **_kwargs) -> None:
+            self._browser_options: dict = {}
+            self._is_alive = True
+            created.append(self)
+
+        async def start(self) -> None:
+            state["started"] += 1
+
+        async def fetch(self, url: str, **_kwargs):
+            if state["fail"]:
+                raise TimeoutError("timed out")
+            return FakeResponse(url=url, headers={"content-type": "text/html"})
+
+        async def close_pages(self) -> None:
+            state["pages"] += 1
+
+        async def close(self) -> None:
+            state["closed"] += 1
+
+    fetcher = ScraplingFetcher(chrome_session_factory=Session, disable_background_downloads=True)
+    assert fetcher.pool_max_sessions == 4
+    req = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        retries=0,
+    )
+    with pytest.raises(TimeoutError):
+        await fetcher.fetch(req)
+    assert state["pages"] == 1 and state["closed"] == 0
+    assert all(f in created[0]._browser_options["args"] for f in BLOAT_PREVENTION_CHROMIUM_FLAGS)
+    state["fail"] = False
+    assert (await fetcher.fetch(req)).status_code == 200
+    assert state["started"] == 1 and state["closed"] == 0
+    state["fail"] = True
+    created[0]._is_alive = False
+    with pytest.raises(TimeoutError):
+        await fetcher.fetch(req)
+    assert state["closed"] == 1
     await fetcher.aclose()

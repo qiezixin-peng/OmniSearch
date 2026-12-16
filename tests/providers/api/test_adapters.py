@@ -578,3 +578,85 @@ async def test_x_api_falls_back_to_browser_when_credits_are_depleted() -> None:
 
     assert results[0].channel is Channel.BROWSER
     assert results[0].raw_payload["api_fallback_reason"] == "PAYMENT_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_arxiv_sanitizes_query_maps_html_size_and_handles_index_timeout() -> None:
+    seen_api_queries: list[str] = []
+    seen_html_sizes: list[str] = []
+
+    async def arxiv_handler(incoming: httpx.Request) -> httpx.Response:
+        if incoming.url.host == "export.arxiv.org":
+            seen_api_queries.append(incoming.url.params["search_query"])
+            return httpx.Response(429, text="rate limited")
+        seen_html_sizes.append(incoming.url.params["size"])
+        html = (
+            '<ol><li class="arxiv-result">'
+            '<p class="list-title"><a href="https://arxiv.org/abs/2401.17264">arXiv</a></p>'
+            '<p class="title">Sanitized Query Result</p>'
+            "</li></ol>"
+        )
+        return httpx.Response(200, text=html)
+
+    class SlowIndex(ProviderAdapter):
+        @property
+        def capabilities(self) -> ProviderCapabilities:
+            return ProviderCapabilities(
+                source_id="openalex",
+                adapter_id="slow",
+                category=SourceCategory.ACADEMIC,
+                channel=Channel.API,
+            )
+
+        async def search(self, _request: SearchRequest):
+            raise TimeoutError("index stalled")
+            yield  # pragma: no cover
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(arxiv_handler)) as client:
+        adapter = ArxivAdapter(client=client, index_fallback=SlowIndex())
+        assert adapter._timeout == 7.0
+        scoped_req = SearchRequest(
+            query_id=uuid4(),
+            query="site:arxiv.org audio:watermark",
+            max_results=5,
+        )
+        small = [item async for item in adapter.search(scoped_req)]
+        large_req = scoped_req.model_copy(update={"max_results": 30})
+        _ = [item async for item in adapter.search(large_req)]
+
+    assert seen_api_queries == ["all:audio watermark", "all:audio watermark"]
+    assert seen_html_sizes == ["25", "50"]
+    assert small[0].external_identifiers["arxiv"] == "2401.17264"
+
+
+@pytest.mark.asyncio
+async def test_crossref_and_openalex_include_polite_email() -> None:
+    seen: list[tuple[str, str, str | None]] = []
+
+    async def handler(incoming: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                incoming.url.host,
+                incoming.headers.get("User-Agent", ""),
+                incoming.url.params.get("mailto"),
+            )
+        )
+        if incoming.url.host == "api.crossref.org":
+            return httpx.Response(200, json={"message": {"items": []}})
+        return httpx.Response(200, json={"results": []})
+
+    email = "r@example.org"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        _ = [
+            item
+            async for item in CrossrefAdapter(client=client, polite_email=email).search(request())
+        ]
+        _ = [
+            item
+            async for item in OpenAlexAdapter(client=client, polite_email=email).search(request())
+        ]
+
+    assert seen == [
+        ("api.crossref.org", f"OmniSearch/0.1 (mailto:{email})", email),
+        ("api.openalex.org", f"OmniSearch/0.1 (mailto:{email})", email),
+    ]

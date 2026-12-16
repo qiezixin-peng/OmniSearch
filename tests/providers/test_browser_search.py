@@ -313,13 +313,31 @@ def test_duckduckgo_scrapling_chain_fits_source_latency_budget() -> None:
         "chrome_managed",
         "chrome_managed",
     ]
-    assert attempts[0][1] is scrapling
-    assert all(fetcher is chrome for _, fetcher, _ in attempts[1:])
+    assert all(fetcher is scrapling for _, fetcher, _ in attempts)
     total_outer_budget_ms = sum(
         adapter._timeout_for_attempt(fetcher, mode) + 3_000
         for _, fetcher, mode in attempts
     )
-    assert total_outer_budget_ms == 34_000
+    assert total_outer_budget_ms == 29_500
+
+    scoped = SearchRequest(
+        query_id=uuid4(),
+        query="audio watermark",
+        domain="example.org",
+        max_results=5,
+    )
+    scoped_attempts = adapter._attempts(scoped)
+    assert [mode.value for _, _, mode in scoped_attempts] == [
+        "http",
+        "http",
+        "chrome_managed",
+    ]
+    assert all(fetcher is scrapling for _, fetcher, _ in scoped_attempts)
+    scoped_budget_ms = sum(
+        adapter._timeout_for_attempt(fetcher, mode) + 3_000
+        for _, fetcher, mode in scoped_attempts
+    )
+    assert scoped_budget_ms == 26_000
 
 
 @pytest.mark.asyncio
@@ -860,12 +878,8 @@ async def test_duckduckgo_handles_202_challenge_and_rotates_on_transport_error()
                     raw_html="<html><body>Accepted</body></html>",
                     metadata={"engine": "fake_scrapling"},
                 )
-            raise RuntimeError("curl: (35) TLS connect error")
-
-    class FallbackChrome(ContentFetcher):
-        backend_name = "patchright_chrome"
-
-        async def fetch(self, request):
+            if self.calls == 2:
+                raise RuntimeError("curl: (35) TLS connect error")
             return FetchedDocument(
                 url=request.url,
                 final_url=request.url,
@@ -876,21 +890,11 @@ async def test_duckduckgo_handles_202_challenge_and_rotates_on_transport_error()
                     '<a data-testid="result-title-a" '
                     'href="https://example.org/ddg">DDG Hit</a>'
                 ),
-                metadata={"engine": "fake_chrome"},
+                metadata={"engine": "fake_scrapling"},
             )
 
-    class FailingSecondChrome(ContentFetcher):
-        backend_name = "patchright_chrome"
-        calls = 0
-
-        async def fetch(self, request):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("Page.goto: net::ERR_CONNECTION_CLOSED")
-            return await FallbackChrome().fetch(request)
-
     adapter = DuckDuckGoBrowserAdapter(
-        chrome_fetcher=FailingSecondChrome(),
+        chrome_fetcher=FakeFetcher(""),
         browser_fallback_fetchers=(Challenge202ThenTransportThenOk(),),
         ego_fetcher=FakeFetcher(""),
         chrome_user_data_dir="C:/dedicated",
@@ -1069,3 +1073,62 @@ async def test_google_goto_follows_reordered_meta_refresh_bounce_and_shares_clie
     ]
     assert len(goto_calls) == 1
     assert all(url.startswith("https://www.google.com.hk/goto?") for url in seen_goto_urls)
+
+
+@pytest.mark.asyncio
+async def test_google_passes_load_dom_false_blocked_domains_and_caps_prepare(
+    monkeypatch,
+) -> None:
+    seen_requests: list = []
+    anchors = "".join(
+        f'<a href="/goto?id={idx}"><h3>Result {idx}</h3></a>' for idx in range(10)
+    )
+
+    class SerpFetcher(ContentFetcher):
+        backend_name = "scrapling_chrome"
+
+        async def fetch(self, request):
+            seen_requests.append(request)
+            return FetchedDocument(
+                url=request.url,
+                final_url="https://www.google.com.hk/search?q=test",
+                mode=request.mode,
+                status_code=200,
+                markdown="",
+                raw_html=f"<html><body>{anchors}</body></html>",
+                metadata={"engine": "fake_scrapling"},
+            )
+
+    goto_client_kwargs: list[dict] = []
+    resolved_count = 0
+
+    async def goto_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal resolved_count
+        resolved_count += 1
+        return httpx.Response(
+            302, headers={"Location": f"https://example.org/{resolved_count}"}, request=request
+        )
+
+    original_client = httpx.AsyncClient
+
+    def make_client(*args, **kwargs):
+        goto_client_kwargs.append(kwargs)
+        cleaned = {k: v for k, v in kwargs.items() if k != "proxy"}
+        return original_client(*args, **cleaned, transport=httpx.MockTransport(goto_handler))
+
+    monkeypatch.setattr("omnisearch.providers.browser.google.httpx.AsyncClient", make_client)
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=FakeFetcher(""),
+        browser_fallback_fetchers=(SerpFetcher(),),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+    )
+    req = SearchRequest(query_id=uuid4(), query="audio watermark", max_results=3)
+
+    results = [item async for item in adapter.search(req)]
+
+    assert len(results) == 3
+    assert seen_requests[0].load_dom is False
+    assert "apis.google.com" in seen_requests[0].blocked_domains
+    assert goto_client_kwargs[0]["timeout"] == 3.0
+    assert resolved_count == 5

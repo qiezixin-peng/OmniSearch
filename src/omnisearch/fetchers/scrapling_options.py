@@ -1,9 +1,22 @@
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from omnisearch.fetchers.base import FetchPolicyError
 from omnisearch.fetchers.models import FetchedDocument, FetchMode, FetchRequest
+
+BLOAT_PREVENTION_CHROMIUM_FLAGS = (
+    "--disable-component-update",
+    "--disable-background-networking",
+    (
+        "--disable-features=OptimizationHints,OptimizationGuideModelDownloading,"
+        "OptimizationHintsFetching,OptimizationTargetPrediction,"
+        "OptimizationGuideOnDeviceModel,Translate,MediaRouter"
+    ),
+    "--disk-cache-size=33554432",
+    "--media-cache-size=8388608",
+)
 
 UNSAFE_CHROMIUM_FLAGS = frozenset(
     {
@@ -18,15 +31,24 @@ UNSAFE_CHROMIUM_FLAGS = frozenset(
 )
 
 
-def sanitize_browser_args(args: Sequence[str], *, disable_gpu: bool) -> list[str]:
+def sanitize_browser_args(
+    args: Sequence[str],
+    *,
+    disable_gpu: bool,
+    disable_background_downloads: bool = False,
+) -> list[str]:
     sanitized = [flag for flag in args if flag not in UNSAFE_CHROMIUM_FLAGS]
     if disable_gpu and "--disable-gpu" not in sanitized:
         sanitized.append("--disable-gpu")
+    if disable_background_downloads:
+        for flag in BLOAT_PREVENTION_CHROMIUM_FLAGS:
+            if flag not in sanitized:
+                sanitized.append(flag)
     return sanitized
 
 
 def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
-    return {
+    options: dict[str, Any] = {
         "timeout": request.timeout_ms,
         "locale": request.locale,
         "proxy": proxy,
@@ -50,10 +72,15 @@ def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
         "max_recorded_requests": request.max_recorded_requests,
         "additional_args": {"device_scale_factor": 1},
     }
+    if request.load_dom is False:
+        options["load_dom"] = False
+    if request.blocked_domains:
+        options["blocked_domains"] = set(request.blocked_domains)
+    return options
 
 
 def build_session_fetch_kwargs(request: FetchRequest) -> dict[str, Any]:
-    return {
+    kwargs: dict[str, Any] = {
         "timeout": request.timeout_ms,
         "solve_cloudflare": request.solve_cloudflare,
         "disable_resources": request.disable_resources,
@@ -62,6 +89,30 @@ def build_session_fetch_kwargs(request: FetchRequest) -> dict[str, Any]:
         "wait_selector": request.wait_selector,
         "wait": request.wait_after_load_ms,
     }
+    if request.load_dom is False:
+        kwargs["load_dom"] = False
+    if request.blocked_domains:
+        kwargs["blocked_domains"] = set(request.blocked_domains)
+    return kwargs
+
+
+def build_session_key(request: FetchRequest, proxy: Any) -> tuple[Any, ...]:
+    profile = str(Path(request.chrome_user_data_dir or "").expanduser().resolve())
+    proxy_key = json.dumps(proxy, sort_keys=True) if proxy is not None else ""
+    return (
+        profile,
+        proxy_key,
+        request.locale or "",
+        bool(request.headless),
+        bool(request.hide_canvas),
+        bool(request.block_webrtc),
+        bool(request.allow_webgl),
+        bool(request.dns_over_https),
+        bool(request.block_ads),
+        bool(request.record_requests),
+        int(request.max_recorded_requests),
+        max(1, int(request.retries)),
+    )
 
 
 def response_to_document(request: FetchRequest, response: Any) -> FetchedDocument:

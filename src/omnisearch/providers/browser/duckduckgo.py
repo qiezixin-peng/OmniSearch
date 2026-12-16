@@ -56,21 +56,25 @@ class DuckDuckGoBrowserAdapter(BrowserSearchAdapter):
         )
         if scrapling is not None:
             # The official Lite endpoint normally completes in about one second.
-            # On a challenge, BrowserSearchAdapter rotates the sticky route. Move
-            # directly to a real browser on that egress and retain one browser
-            # retry after a second rotation. Repeating Lite commonly challenges
-            # the new route too without adding coverage.
-            attempts.extend(
-                [
-                    (
-                        relaxed_url if relaxed_url != html_url else html_url,
-                        scrapling,
-                        FetchMode.HTTP,
-                    ),
-                    (dynamic_url, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
-                    (dynamic_url, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
-                ]
-            )
+            # On a challenge, BrowserSearchAdapter rotates the sticky route. When
+            # scoped queries relaxed site:, try the exact Lite endpoint next,
+            # then fall back to Scrapling's stealthy browser on the dynamic page.
+            if relaxed_url != html_url:
+                attempts.extend(
+                    [
+                        (relaxed_url, scrapling, FetchMode.HTTP),
+                        (html_url, scrapling, FetchMode.HTTP),
+                        (dynamic_url, scrapling, FetchMode.CHROME_MANAGED),
+                    ]
+                )
+            else:
+                attempts.extend(
+                    [
+                        (html_url, scrapling, FetchMode.HTTP),
+                        (dynamic_url, scrapling, FetchMode.CHROME_MANAGED),
+                        (dynamic_url, scrapling, FetchMode.CHROME_MANAGED),
+                    ]
+                )
         else:
             attempts.extend(
                 [
@@ -92,9 +96,9 @@ class DuckDuckGoBrowserAdapter(BrowserSearchAdapter):
         return attempts[: self.max_attempts]
 
     def _timeout_for_attempt(self, fetcher: ContentFetcher, mode: FetchMode) -> int:
-        # Including the outer 3s cancellation/cleanup allowance, the worst-case
-        # chain is 8s + 13s + 13s = 34s, fitting inside the 35s source deadline.
-        return 5_000 if mode is FetchMode.HTTP else 10_000
+        # Including the outer 3s cancellation/cleanup allowance, worst-case
+        # outer budgets stay <= 29.5s (and <= 26s when relaxed HTTP tries twice).
+        return 4_500 if mode is FetchMode.HTTP else 8_000
 
     def _relaxed_search_url(self, request: SearchRequest) -> str:
         query = request.query + (f" site:{request.domain}" if request.domain else "")

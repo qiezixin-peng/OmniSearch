@@ -390,3 +390,55 @@ def test_ensure_rotates_healthy_instance_with_dead_egress_without_restarting(
     manager.ensure()
 
     assert events == ["rotate"]
+
+
+def test_dedup_wraps_cross_region_failover_and_log_rotation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from omnisearch.network.sticky_proxy_config import inject_dedicated_egress
+
+    (tmp_path / "proxy_providers").mkdir()
+    (tmp_path / "proxy_providers" / "p1.yaml").write_text(
+        "proxies:\n- {name: '🇭🇰 HK-01', type: ss, server: 1.2.3.4, port: 443}\n", encoding="utf-8"
+    )
+    cfg = {
+        "proxies": [
+            {"name": "[HEALTHY:p1] 🇭🇰 HK-01", "type": "ss", "server": "1.2.3.4", "port": 443},
+            {"name": "🇺🇸 US-01", "type": "ss", "server": "5.6.7.8", "port": 443},
+        ],
+        "proxy-providers": {"p1": {"type": "file", "path": "./proxy_providers/p1.yaml"}},
+    }
+    assert inject_dedicated_egress(cfg, clash_config_dir=tmp_path)
+    assert cfg["proxy-groups"][0]["proxies"] == ["🇺🇸 US-01"]
+
+    exe = tmp_path / "verge-mihomo.exe"
+    exe.write_bytes(b"bin")
+    mgr = StickyProxyManager(
+        runtime_dir=tmp_path / "rt", clash_config_dir=tmp_path, mihomo_executable=exe
+    )
+    mgr._quarantine_route("google", "[HEALTHY:p1] 🇭🇰 HK-03")
+    group = {
+        "type": "Selector",
+        "now": "[HEALTHY:p1] 🇭🇰 HK-01",
+        "all": ["[HEALTHY:p1] 🇭🇰 HK-01", "[p1] 🇭🇰 HK-01", "[p1] 🇭🇰 HK-03", "🇭🇰 HK-02", "🇯🇵 JP-01"],
+    }
+    proxies = {"OmniSearch-Egress": group, "[p1] 🇭🇰 HK-03": {}, "🇭🇰 HK-02": {}, "🇯🇵 JP-01": {}}
+    monkeypatch.setattr(mgr, "_selector_snapshot", lambda: (proxies, "OmniSearch-Egress", group))
+    delays = {"[p1] 🇭🇰 HK-03": 20, "🇭🇰 HK-02": 30, "🇯🇵 JP-01": 90}
+    monkeypatch.setattr("omnisearch.network.sticky_proxy.fetch_group_delays", lambda *_: delays)
+    puts: list[str] = []
+    ok = type("R", (), {"raise_for_status": lambda _s: None})()
+    monkeypatch.setattr(
+        "omnisearch.network.sticky_proxy.httpx.put",
+        lambda _u, *, json, **_kw: puts.append(json["name"]) or ok,
+    )
+    monkeypatch.setattr(mgr, "_egress_healthy", lambda **_kw: True)
+    assert mgr._rotate_unlocked("google:access_denied") == "🇯🇵 JP-01" and puts == ["🇯🇵 JP-01"]
+
+    log_path = mgr.runtime_dir / "mihomo.log"
+    log_path.write_bytes(b"x" * 1_048_577)
+    proc = type("P", (), {"pid": 9})()
+    monkeypatch.setattr("omnisearch.network.sticky_proxy.subprocess.Popen", lambda *a, **kw: proc)
+    mgr._start()
+    assert (mgr.runtime_dir / "mihomo.prev.log").stat().st_size == 1_048_577
+    assert log_path.stat().st_size == 0

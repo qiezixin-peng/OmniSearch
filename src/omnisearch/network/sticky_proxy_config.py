@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -15,81 +17,157 @@ DEDICATED_SELECTOR = "OmniSearch-Egress"
 BLOCKED_NODE_LABELS = ("官网", "流量", "剩余", "到期", "重置", "套餐")
 META_PROXY_TYPES = frozenset(
     {
-        "Selector",
-        "Select",
-        "URLTest",
-        "UrlTest",
-        "Fallback",
-        "LoadBalance",
-        "Direct",
-        "Reject",
-        "Compatible",
+        "Selector", "Select", "URLTest", "UrlTest", "Fallback",
+        "LoadBalance", "Direct", "Reject", "Compatible",
     }
 )
 META_PROXY_TYPE_NAMES = frozenset(
     {
-        "selector",
-        "select",
-        "urltest",
-        "url-test",
-        "fallback",
-        "loadbalance",
-        "load-balance",
-        "direct",
-        "reject",
-        "compatible",
+        "selector", "select", "urltest", "url-test", "fallback",
+        "loadbalance", "load-balance", "direct", "reject", "compatible",
     }
 )
 _DIRECT_DNS_SERVERS = ("223.5.5.5", "119.29.29.29")
 _CONFLICTING_LISTENER_KEYS = (
-    "port",
-    "socks-port",
-    "redir-port",
-    "tproxy-port",
-    "external-controller-pipe",
-    "external-controller-unix",
-    "external-controller-tls",
-    "listeners",
+    "port", "socks-port", "redir-port", "tproxy-port",
+    "external-controller-pipe", "external-controller-unix", "external-controller-tls", "listeners",
 )
 _GEO_DATA_FILES = ("Country.mmdb", "ASN.mmdb", "geoip.dat", "geosite.dat")
+_REGION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("hk", re.compile(r"香港|hong\s*kong|(?<![a-z])hk(?![a-z])|🇭🇰", re.I)),
+    ("jp", re.compile(r"日本|东京|大阪|japan|tokyo|osaka|(?<![a-z])jp(?![a-z])|🇯🇵", re.I)),
+    ("sg", re.compile(r"新加坡|狮城|singapore|(?<![a-z])sg(?![a-z])|🇸🇬", re.I)),
+    ("tw", re.compile(r"台湾|台北|taiwan|taipei|(?<![a-z])tw(?![a-z])|🇹🇼", re.I)),
+    ("us", re.compile(r"美国|洛杉矶|圣何塞|西雅图|united\s*states|(?<![a-z])us(?![a-z])|🇺🇸", re.I)),
+    ("kr", re.compile(r"韩国|首尔|korea|seoul|(?<![a-z])kr(?![a-z])|🇰🇷", re.I)),
+    (
+        "eu",
+        re.compile(
+            r"德国|英国|法国|荷兰|法兰克福|伦敦|germany|london|frankfurt|"
+            r"(?<![a-z])(?:de|uk|fr|nl)(?![a-z])|🇩🇪|🇬🇧|🇫🇷|🇳🇱",
+            re.I,
+        ),
+    ),
+)
 
 
-def inject_dedicated_egress(config: dict[str, Any]) -> bool:
+def canonical_route_key(name: str) -> str:
+    return re.sub(r"^\[HEALTHY:([^\]]+)\]\s*", r"[\1] ", name.strip()).strip()
+
+
+def classify_route_region(name: str) -> str:
+    stripped = re.sub(r"^\[[^\]]+\]\s*", "", name.strip())
+    for text in (stripped, name):
+        for region, pattern in _REGION_PATTERNS:
+            if pattern.search(text):
+                return region
+    return "other"
+
+
+def _proxy_endpoint(item: Any) -> tuple[str, int] | None:
+    if not isinstance(item, dict):
+        return None
+    server = item.get("server")
+    port = item.get("port")
+    if not isinstance(server, str) or not server.strip() or isinstance(port, bool) or port is None:
+        return None
+    try:
+        return (server.strip().casefold(), int(port))
+    except (TypeError, ValueError):
+        return None
+
+
+def _collect_provider_inventory(
+    clash_config_dir: Path | None,
+    raw_providers: Any,
+    provider_names: list[str],
+) -> tuple[set[tuple[str, int]], set[str]]:
+    endpoints: set[tuple[str, int]] = set()
+    canonical_names: set[str] = set()
+    if clash_config_dir is None or not provider_names:
+        return endpoints, canonical_names
+    files: list[Path] = []
+    providers_dir = clash_config_dir / "proxy_providers"
+    if providers_dir.is_dir():
+        files.extend(sorted(providers_dir.glob("*.yaml")))
+        files.extend(sorted(providers_dir.glob("*.yml")))
+    if isinstance(raw_providers, dict):
+        for meta in raw_providers.values():
+            if isinstance(meta, dict) and isinstance(meta.get("path"), str):
+                candidate = (clash_config_dir / meta["path"]).resolve()
+                if candidate.is_file() and candidate not in files:
+                    files.append(candidate)
+    for path in files:
+        doc = None
+        with suppress(OSError, yaml.YAMLError):
+            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("proxies"), list):
+            continue
+        for entry in doc["proxies"]:
+            if (ep := _proxy_endpoint(entry)) is not None:
+                endpoints.add(ep)
+            pname = entry.get("name") if isinstance(entry, dict) else None
+            if isinstance(pname, str) and pname.strip():
+                canonical_names.add(canonical_route_key(pname))
+                canonical_names.update(
+                    canonical_route_key(f"[{prov}] {pname.strip()}") for prov in provider_names
+                )
+    return endpoints, canonical_names
+
+
+def inject_dedicated_egress(config: dict[str, Any], clash_config_dir: Path | None = None) -> bool:
     """Route all private listener traffic through a single controllable selector."""
+    raw_providers = config.get("proxy-providers")
+    provider_names = (
+        [str(key) for key in raw_providers if str(key)] if isinstance(raw_providers, dict) else []
+    )
+    provider_endpoints, provider_names_canon = _collect_provider_inventory(
+        clash_config_dir, raw_providers, provider_names
+    )
     raw_proxies = config.get("proxies")
     inline_proxies: list[str] = []
     if isinstance(raw_proxies, list):
+        unwrapped_keys = {
+            canonical_route_key(item["name"])
+            for item in raw_proxies
+            if isinstance(item, dict)
+            and isinstance(item.get("name"), str)
+            and item["name"]
+            and not item["name"].lstrip().startswith("[HEALTHY:")
+        }
+        seen_names, seen_keys, seen_endpoints = set(), set(), set()
         for item in raw_proxies:
             if not isinstance(item, dict):
                 continue
             name = item.get("name")
             proxy_type = str(item.get("type") or "").strip().casefold()
             if (
-                isinstance(name, str)
-                and name
-                and proxy_type not in META_PROXY_TYPE_NAMES
-                and not any(label in name for label in BLOCKED_NODE_LABELS)
+                not isinstance(name, str)
+                or not name
+                or proxy_type in META_PROXY_TYPE_NAMES
+                or any(label in name for label in BLOCKED_NODE_LABELS)
             ):
-                inline_proxies.append(name)
-    raw_providers = config.get("proxy-providers")
-    provider_names = (
-        [str(key) for key in raw_providers if str(key)]
-        if isinstance(raw_providers, dict)
-        else []
-    )
+                continue
+            ckey, ep = canonical_route_key(name), _proxy_endpoint(item)
+            if (ep is not None and (ep in provider_endpoints or ep in seen_endpoints)) or (
+                name.lstrip().startswith("[HEALTHY:")
+                and (ckey in provider_names_canon or ckey in unwrapped_keys or ckey in seen_keys)
+            ) or name in seen_names:
+                continue
+            seen_names.add(name)
+            seen_keys.add(ckey)
+            if ep is not None:
+                seen_endpoints.add(ep)
+            inline_proxies.append(name)
     if not inline_proxies and not provider_names:
         return False
 
-    dedicated_group: dict[str, Any] = {
-        "name": DEDICATED_SELECTOR,
-        "type": "select",
-    }
+    dedicated_group: dict[str, Any] = {"name": DEDICATED_SELECTOR, "type": "select"}
     if inline_proxies:
         dedicated_group["proxies"] = inline_proxies
     if provider_names:
         dedicated_group["use"] = provider_names
         dedicated_group["exclude-filter"] = "|".join(BLOCKED_NODE_LABELS)
-
     config["proxy-groups"] = [dedicated_group]
     config.pop("rule-providers", None)
     config["rules"] = [
@@ -98,6 +176,41 @@ def inject_dedicated_egress(config: dict[str, Any]) -> bool:
         f"MATCH,{DEDICATED_SELECTOR}",
     ]
     return True
+
+
+def deduplicate_candidate_routes(
+    raw_names: list[str], proxies: dict[str, Any], current: str | None
+) -> list[str]:
+    current_key = canonical_route_key(current) if current else None
+    current_ep = _proxy_endpoint(proxies.get(current)) if current else None
+    result: list[str] = []
+    key_index: dict[str, int] = {}
+    ep_index: dict[tuple[str, int], int] = {}
+    for name in raw_names:
+        if (
+            not isinstance(name, str)
+            or not name
+            or name == current
+            or any(label in name for label in BLOCKED_NODE_LABELS)
+            or (proxies.get(name) or {}).get("type") in META_PROXY_TYPES
+        ):
+            continue
+        ckey, ep = canonical_route_key(name), _proxy_endpoint(proxies.get(name))
+        if (current_key and ckey == current_key) or (current_ep and ep == current_ep):
+            continue
+        existing_idx = key_index.get(ckey)
+        if existing_idx is None and ep is not None:
+            existing_idx = ep_index.get(ep)
+        if existing_idx is not None:
+            is_wrapped = result[existing_idx].lstrip().startswith("[HEALTHY:")
+            if is_wrapped and not name.lstrip().startswith("[HEALTHY:"):
+                result[existing_idx] = name
+            continue
+        key_index[ckey] = len(result)
+        if ep is not None:
+            ep_index[ep] = len(result)
+        result.append(name)
+    return result
 
 
 def _is_direct_ip_dns(entry: Any) -> bool:
@@ -157,7 +270,7 @@ def prepare_runtime_config(
     tun = config.get("tun")
     if isinstance(tun, dict):
         tun["enable"] = False
-    inject_dedicated_egress(config)
+    inject_dedicated_egress(config, clash_config_dir=clash_config_dir)
     sanitize_dns_config(config)
 
     runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -261,7 +374,7 @@ def count_quarantined_routes(runtime_dir: Path) -> int:
                 and isinstance(expires_at, (int, float))
                 and expires_at > now
             ):
-                active_routes.add(name)
+                active_routes.add(canonical_route_key(name))
     return len(active_routes)
 
 
@@ -315,10 +428,8 @@ def fetch_group_delays(
     return {
         name: int(delay)
         for name, delay in payload.items()
-        if (
-            isinstance(name, str)
-            and not isinstance(delay, bool)
-            and isinstance(delay, (int, float))
-            and delay > 0
-        )
+        if isinstance(name, str)
+        and isinstance(delay, (int, float))
+        and not isinstance(delay, bool)
+        and delay > 0
     }

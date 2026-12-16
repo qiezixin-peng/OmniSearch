@@ -4,7 +4,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -16,7 +16,10 @@ from omnisearch.network.sticky_proxy_config import (
     DEDICATED_SELECTOR,
     META_PROXY_TYPE_NAMES,
     META_PROXY_TYPES,
+    canonical_route_key,
+    classify_route_region,
     count_quarantined_routes,
+    deduplicate_candidate_routes,
     fetch_group_delays,
     inject_dedicated_egress,
     pick_selector_group,
@@ -271,15 +274,25 @@ class StickyProxyManager:
         scope = reason.partition(":")[0] if reason.endswith(":access_denied") else ""
         if scope and isinstance(current, str):
             self._quarantine_route(scope, current)
-        quarantined = self._active_quarantined_routes(scope) if scope else set()
-        candidates = [
+        quarantine_scope = (
+            reason.partition(":")[0]
+            if reason.endswith((":access_denied", ":transport_error"))
+            else ""
+        )
+        quarantined = (
+            self._active_quarantined_routes(quarantine_scope) if quarantine_scope else set()
+        )
+        quarantined_canon = {canonical_route_key(item) for item in quarantined}
+        candidates = deduplicate_candidate_routes(
+            list(group.get("all", [])),
+            proxies,
+            current if isinstance(current, str) else None,
+        )
+        preferred = [
             name
-            for name in group.get("all", [])
-            if name != current
-            and not any(label in name for label in self._BLOCKED_NODE_LABELS)
-            and (proxies.get(name) or {}).get("type") not in self._META_PROXY_TYPES
+            for name in candidates
+            if name not in quarantined and canonical_route_key(name) not in quarantined_canon
         ]
-        preferred = [name for name in candidates if name not in quarantined]
         if preferred:
             candidates = preferred
         if not candidates:
@@ -288,9 +301,18 @@ class StickyProxyManager:
         ordered = candidates[start:] + candidates[:start]
         delays = fetch_group_delays(self.controller_port, group_name)
         if delays:
+            delayed = [name for name in candidates if name in delays]
+            cur_region = classify_route_region(current or "") if quarantine_scope else "other"
+            cross = cur_region != "other" and any(
+                classify_route_region(name) != cur_region for name in delayed
+            )
             fast = sorted(
-                (name for name in candidates if name in delays),
-                key=lambda name: delays[name],
+                delayed,
+                key=lambda name: (
+                    (1 if classify_route_region(name) == cur_region else 0, delays[name])
+                    if cross
+                    else (0, delays[name])
+                ),
             )
             fast_set = set(fast)
             ordered = fast + [name for name in ordered if name not in fast_set]
@@ -334,6 +356,9 @@ class StickyProxyManager:
 
     def _start(self) -> None:
         log_path = self.runtime_dir / "mihomo.log"
+        with suppress(OSError):
+            if log_path.is_file() and log_path.stat().st_size > 1_048_576:
+                os.replace(log_path, self.runtime_dir / "mihomo.prev.log")
         log = log_path.open("ab")
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
@@ -367,9 +392,7 @@ class StickyProxyManager:
                 creationflags=creation_flags,
                 close_fds=True,
             )
-            (self.runtime_dir / "mihomo.pid").write_text(
-                str(process.pid), encoding="ascii"
-            )
+            (self.runtime_dir / "mihomo.pid").write_text(str(process.pid), encoding="ascii")
         finally:
             log.close()
 
@@ -382,11 +405,8 @@ class StickyProxyManager:
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-            check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=creation_flags, check=False,
         )
         pid_path.unlink(missing_ok=True)
         self._last_egress_check = 0.0
@@ -413,9 +433,7 @@ class StickyProxyManager:
     def _healthy(self) -> bool:
         try:
             response = httpx.get(
-                f"http://127.0.0.1:{self.controller_port}/version",
-                timeout=0.5,
-                trust_env=False,
+                f"http://127.0.0.1:{self.controller_port}/version", timeout=0.5, trust_env=False
             )
             return response.status_code == 200 and "version" in response.json()
         except (httpx.HTTPError, ValueError):

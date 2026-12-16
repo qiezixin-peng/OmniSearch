@@ -86,3 +86,19 @@ def test_documentation_sources_registered_and_select_falls_back_to_web() -> None
     )
     selected = web_only.select({SourceCategory.DOCUMENTATION})
     assert [source.source_id for source in selected] == ["google"]
+
+
+def test_web_priorities_and_duckduckgo_domain_filter() -> None:
+    registry = build_default_registry()
+    assert registry.get("google").priority == 0
+    assert registry.get("duckduckgo").priority == 1
+    assert registry.get("brave").priority == 1
+    assert registry.get("rsshub").priority == 2
+    assert registry.get("internet_archive").priority == 2
+    assert registry.get("youtube").priority == 2
+    for source_id in ("arxiv", "crossref", "openalex"):
+        assert registry.get(source_id).priority == 0
+    assert all(
+        adapter.supports_domain_filter for adapter in registry.get("duckduckgo").adapters
+    )
+    assert len(registry.list(enabled_only=False)) == 24

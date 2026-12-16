@@ -12,6 +12,7 @@ from omnisearch.fetchers import (
     PatchrightFetcher,
     StealthBrowserUnavailable,
 )
+from omnisearch.fetchers.scrapling_options import BLOAT_PREVENTION_CHROMIUM_FLAGS
 from omnisearch.fetchers.stealth import _subprocess_options
 
 
@@ -326,3 +327,105 @@ async def test_patchright_active_idle_reaper_closes_context_without_new_requests
     assert closes == 1
 
     await fetcher.aclose()
+
+
+@pytest.mark.asyncio
+async def test_camoufox_closes_transport_after_exit_and_timeout(tmp_path, monkeypatch) -> None:
+    python_exe = tmp_path / "python.exe"
+    python_exe.touch()
+    transports = []
+
+    class FakeTransport:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    class FakeProcess:
+        def __init__(self, *, hang: bool) -> None:
+            self.hang = hang
+            self.returncode = None if hang else 0
+            self.killed = False
+            self._transport = FakeTransport()
+            transports.append(self._transport)
+
+        async def communicate(self, _stdin):
+            if self.hang:
+                await asyncio.sleep(1.0)
+            payload = (
+                'OMNISEARCH_CAMOUFOX_RESULT:{"final_url":"https://example.com",'
+                '"status_code":200,"text":"ok"}'
+            )
+            return payload.encode("utf-8"), b""
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return int(self.returncode or 0)
+
+    hang_mode = False
+
+    async def fake_exec(*_args, **_kwargs):
+        return FakeProcess(hang=hang_mode)
+
+    monkeypatch.setattr("omnisearch.fetchers.camoufox.asyncio.create_subprocess_exec", fake_exec)
+    fetcher = CamoufoxFetcher(python_exe)
+    req = FetchRequest(
+        url="https://example.com",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        timeout_ms=1_000,
+    )
+    doc = await fetcher.fetch(req)
+    assert doc.status_code == 200 and transports[0].closed == 1
+
+    hang_mode = True
+    orig_wait_for = asyncio.wait_for
+    monkeypatch.setattr(
+        "omnisearch.fetchers.camoufox.asyncio.wait_for",
+        lambda coro, **_kw: orig_wait_for(coro, timeout=0.05),
+    )
+    with pytest.raises(StealthBrowserUnavailable, match="timed out"):
+        await fetcher.fetch(req)
+    assert transports[1].closed == 1
+
+
+@pytest.mark.asyncio
+async def test_patchright_bloat_flags_and_blocked_domains_routing(tmp_path) -> None:
+    fetcher = PatchrightFetcher(disable_background_downloads=True)
+    assert fetcher.pool_max_contexts == 4
+    req = FetchRequest(
+        url="https://www.google.com/search?q=test",
+        mode=FetchMode.CHROME_MANAGED,
+        chrome_user_data_dir=str(tmp_path / "profile"),
+        block_ads=False,
+        disable_resources=False,
+        blocked_domains=("apis.google.com", "doubleclick.net"),
+    )
+    opts = fetcher._launch_options(req, tmp_path / "profile" / "patchright", None)
+    assert all(flag in opts["args"] for flag in BLOAT_PREVENTION_CHROMIUM_FLAGS)
+
+    events: list[tuple[str, str]] = []
+
+    class FakeRoute:
+        def __init__(self, url: str) -> None:
+            self.request = type("Req", (), {"url": url, "resource_type": "script"})()
+
+        async def abort(self) -> None:
+            events.append(("abort", self.request.url))
+
+        async def continue_(self) -> None:
+            events.append(("continue", self.request.url))
+
+    handler = fetcher._route_handler(req)
+    await handler(FakeRoute("https://apis.google.com/js/api.js"))
+    await handler(FakeRoute("https://pixel.doubleclick.net/collect"))
+    await handler(FakeRoute("https://www.google.com/search?q=test"))
+    assert events == [
+        ("abort", "https://apis.google.com/js/api.js"),
+        ("abort", "https://pixel.doubleclick.net/collect"),
+        ("continue", "https://www.google.com/search?q=test"),
+    ]

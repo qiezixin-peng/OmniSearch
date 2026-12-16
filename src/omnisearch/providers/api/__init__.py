@@ -3,11 +3,13 @@ from omnisearch.providers.api.brave import BraveSearchAdapter
 from omnisearch.providers.api.discovery import (
     BlueskyAdapter,
     EuropePmcAdapter,
-    GdeltAdapter,
     HackerNewsAdapter,
     HuggingFaceAdapter,
-    InternetArchiveAdapter,
     XSearchAdapter,
+)
+from omnisearch.providers.api.discovery_media import (
+    GdeltAdapter,
+    InternetArchiveAdapter,
     YouTubeAdapter,
     YtDlpYouTubeAdapter,
 )

@@ -1,3 +1,4 @@
+import asyncio
 import re
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
@@ -43,7 +44,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
         super().__init__(
             client=client,
             user_agent="OmniSearch/0.1 arXiv research client",
-            timeout_seconds=12.0,
+            timeout_seconds=7.0,
             trust_environment_proxy=True,
             max_attempts=1,
             fallback_proxy_resolver=fallback_proxy_resolver,
@@ -76,7 +77,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
         if identifier_match:
             params["id_list"] = identifier_match.group(1)
         else:
-            params["search_query"] = f"all:{request.query}"
+            params["search_query"] = f"all:{self._sanitize_query(request.query)}"
         try:
             xml = await self._get_text(
                 self.endpoint,
@@ -87,10 +88,11 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
             if self._index_fallback is not None:
                 found = False
                 try:
-                    async for item in self._search_index(request, api_error):
-                        found = True
-                        yield item
-                except ProviderError:
+                    async with asyncio.timeout(5.0):
+                        async for item in self._search_index(request, api_error):
+                            found = True
+                            yield item
+                except (ProviderError, TimeoutError):
                     pass
                 if found:
                     return
@@ -175,6 +177,12 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
                 return re.sub(r"v\d+$", "", match.group(1), flags=re.IGNORECASE)
         return None
 
+    @staticmethod
+    def _sanitize_query(query: str) -> str:
+        without_site = re.sub(r"(?i)(?:^|\s)site:\S+", " ", query)
+        cleaned = " ".join(without_site.replace(":", " ").split())
+        return cleaned or query.strip()
+
     async def _search_html(
         self, request: SearchRequest, api_error: ProviderError
     ) -> AsyncIterator[SearchResult]:
@@ -185,7 +193,7 @@ class ArxivAdapter(HttpProvider, ProviderAdapter):
                 "searchtype": "all",
                 "abstracts": "show",
                 "order": "-announced_date_first",
-                "size": request.max_results,
+                "size": next((s for s in (25, 50, 100, 200) if s >= request.max_results), 25),
             },
             headers={"Accept": "text/html"},
         )
@@ -224,10 +232,22 @@ class CrossrefAdapter(HttpProvider, ProviderAdapter):
     endpoint = "https://api.crossref.org/works"
     min_interval_seconds = 1.0
 
-    def __init__(self, *, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        polite_email: str | None = None,
+    ) -> None:
         # Stay inside both the API and Scholar recovery budgets. A 30-second
         # socket timeout made one transient TLS failure stall an entire turn.
-        super().__init__(client=client, timeout_seconds=8.0, max_attempts=2)
+        cleaned_email = polite_email.strip() if polite_email and polite_email.strip() else None
+        user_agent = (
+            f"OmniSearch/0.1 (mailto:{cleaned_email})" if cleaned_email else "OmniSearch/0.1"
+        )
+        super().__init__(
+            client=client, timeout_seconds=8.0, max_attempts=2, user_agent=user_agent
+        )
+        self.polite_email = cleaned_email
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -252,6 +272,8 @@ class CrossrefAdapter(HttpProvider, ProviderAdapter):
         }
         if request.cursor:
             params["cursor"] = request.cursor
+        if self.polite_email:
+            params["mailto"] = self.polite_email
         payload = await self._get_json(self.endpoint, params=params)
         message = payload.get("message", {})
         for item in message.get("items", []):
@@ -288,13 +310,24 @@ class OpenAlexAdapter(HttpProvider, ProviderAdapter):
     min_interval_seconds = 1.0
 
     def __init__(
-        self, *, client: httpx.AsyncClient | None = None, api_key: str | None = None
+        self,
+        *,
+        client: httpx.AsyncClient | None = None,
+        api_key: str | None = None,
+        polite_email: str | None = None,
     ) -> None:
         # Keep retries inside SearchService's 20-second API budget. OpenAlex can
         # return a long Retry-After on 429; three attempts would otherwise be
         # misreported by the outer deadline as TIMEOUT instead of RATE_LIMITED.
-        super().__init__(client=client, timeout_seconds=12.0, max_attempts=2)
+        cleaned_email = polite_email.strip() if polite_email and polite_email.strip() else None
+        user_agent = (
+            f"OmniSearch/0.1 (mailto:{cleaned_email})" if cleaned_email else "OmniSearch/0.1"
+        )
+        super().__init__(
+            client=client, timeout_seconds=12.0, max_attempts=2, user_agent=user_agent
+        )
         self.api_key = api_key
+        self.polite_email = cleaned_email
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -320,6 +353,8 @@ class OpenAlexAdapter(HttpProvider, ProviderAdapter):
             params["cursor"] = request.cursor
         if self.api_key:
             params["api_key"] = self.api_key
+        if self.polite_email:
+            params["mailto"] = self.polite_email
         payload = await self._get_json(self.endpoint, params=params)
         for item in payload.get("results", []):
             doi = (item.get("doi") or "").removeprefix("https://doi.org/")

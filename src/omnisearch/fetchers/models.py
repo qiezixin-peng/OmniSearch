@@ -37,6 +37,8 @@ class FetchRequest(StrictModel):
     solve_cloudflare: bool = False
     block_ads: bool = True
     disable_resources: bool = False
+    load_dom: bool = True
+    blocked_domains: tuple[str, ...] = ()
     network_idle: bool = False
     hide_canvas: bool = False
     block_webrtc: bool = False

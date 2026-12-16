@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +91,12 @@ class CamoufoxFetcher(ContentFetcher):
                 process.kill()
                 await process.wait()
             raise
+        finally:
+            if process.returncode is not None:
+                transport = getattr(process, "_transport", None)
+                if transport is not None:
+                    with suppress(Exception):
+                        transport.close()
         output = stdout.decode("utf-8", errors="replace")
         if process.returncode != 0:
             detail = stderr.decode("utf-8", errors="replace").strip()

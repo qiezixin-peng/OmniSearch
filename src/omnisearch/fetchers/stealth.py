@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from urllib.parse import urlparse
 
 from omnisearch.fetchers.base import ContentFetcher, FetchPolicyError
 from omnisearch.fetchers.camoufox import (
@@ -15,6 +16,7 @@ from omnisearch.fetchers.camoufox import (
     validate_managed_browser_request,
 )
 from omnisearch.fetchers.models import FetchedDocument, FetchRequest
+from omnisearch.fetchers.scrapling_options import BLOAT_PREVENTION_CHROMIUM_FLAGS
 
 __all__ = [
     "CamoufoxFetcher",
@@ -44,15 +46,17 @@ class PatchrightFetcher(ContentFetcher):
         channel: str = "chrome",
         headless: bool = True,
         disable_gpu: bool = True,
+        disable_background_downloads: bool = False,
         secret_resolver: Callable[[str], Any] | None = None,
         enable_pool: bool = True,
         pool_idle_seconds: float = 90.0,
-        pool_max_contexts: int = 2,
+        pool_max_contexts: int = 4,
         pool_max_uses: int = 25,
     ) -> None:
         self.channel = channel
         self.headless = headless
         self.disable_gpu = disable_gpu
+        self.disable_background_downloads = disable_background_downloads
         self._secret_resolver = secret_resolver
         self.enable_pool = enable_pool
         self.pool_idle_seconds = pool_idle_seconds
@@ -211,7 +215,7 @@ class PatchrightFetcher(ContentFetcher):
             else:
                 page = context.pages[0]
             try:
-                if request.block_ads or request.disable_resources:
+                if request.block_ads or request.disable_resources or request.blocked_domains:
                     await page.route("**/*", self._route_handler(request))
                 response = await page.goto(
                     str(request.url),
@@ -274,6 +278,10 @@ class PatchrightFetcher(ContentFetcher):
                         "--disable-quic",
                     ]
                 )
+        if self.disable_background_downloads:
+            for flag in BLOAT_PREVENTION_CHROMIUM_FLAGS:
+                if flag not in args:
+                    args.append(flag)
         if args:
             options["args"] = args
         if request.locale:
@@ -388,15 +396,35 @@ class PatchrightFetcher(ContentFetcher):
 
     @staticmethod
     def _route_handler(request: FetchRequest):
+        blocked_domains = tuple(
+            domain.strip().lower().lstrip(".")
+            for domain in request.blocked_domains
+            if domain and domain.strip()
+        )
+
         async def handle(route: Any) -> None:
             resource_type = route.request.resource_type
-            url = route.request.url.casefold()
+            raw_url = route.request.url
+            url = raw_url.casefold()
             blocked_type = request.disable_resources and resource_type in {"image", "media", "font"}
             blocked_ad = request.block_ads and any(
                 marker in url
                 for marker in ("doubleclick.net", "googlesyndication.com", "/ads/", "adservice.")
             )
-            await (route.abort() if blocked_type or blocked_ad else route.continue_())
+            hostname = (urlparse(raw_url).hostname or "").lower().rstrip(".")
+            blocked_domain = bool(
+                hostname
+                and blocked_domains
+                and any(
+                    hostname == domain or hostname.endswith(f".{domain}")
+                    for domain in blocked_domains
+                )
+            )
+            await (
+                route.abort()
+                if blocked_type or blocked_ad or blocked_domain
+                else route.continue_()
+            )
 
         return handle
 

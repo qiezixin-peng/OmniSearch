@@ -19,6 +19,7 @@ class HttpProvider:
         trust_environment_proxy: bool = False,
         max_attempts: int = 3,
         retry_base_seconds: float = 0.5,
+        max_retry_after_seconds: float = 3.0,
         fallback_proxy_resolver: Callable[[], str | None] | None = None,
     ) -> None:
         self._client = client
@@ -27,6 +28,7 @@ class HttpProvider:
         self._trust_environment_proxy = trust_environment_proxy
         self._max_attempts = max(1, max_attempts)
         self._retry_base_seconds = max(0.0, retry_base_seconds)
+        self._max_retry_after_seconds = max(0.0, max_retry_after_seconds)
         self._fallback_proxy_resolver = fallback_proxy_resolver
         self._headers = {"User-Agent": user_agent, "Accept": "application/json"}
 
@@ -84,7 +86,7 @@ class HttpProvider:
             if not proxy_url:
                 raise
             async with httpx.AsyncClient(
-                timeout=self._timeout,
+                timeout=min(self._timeout, 8.0),
                 follow_redirects=True,
                 headers=self._headers,
                 proxy=proxy_url,
@@ -139,27 +141,40 @@ class HttpProvider:
                 continue
             if response.status_code not in {429, 500, 502, 503, 504}:
                 break
+            if (
+                response.status_code == 429
+                and (raw_delay := self._raw_retry_after(response)) is not None
+                and raw_delay > self._max_retry_after_seconds
+            ):
+                break
             if attempt + 1 >= max_attempts:
                 break
             await asyncio.sleep(self._retry_delay(response, attempt))
         assert response is not None
         return response
 
-    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
-        fallback = self._retry_base_seconds * (2**attempt)
+    @staticmethod
+    def _raw_retry_after(response: httpx.Response) -> float | None:
         value = response.headers.get("Retry-After")
         if not value:
-            return fallback
+            return None
         try:
-            return min(10.0, max(0.0, float(value)))
+            return max(0.0, float(value))
         except ValueError:
             try:
                 retry_at = parsedate_to_datetime(value)
                 if retry_at.tzinfo is None:
                     retry_at = retry_at.replace(tzinfo=UTC)
-                return min(10.0, max(0.0, (retry_at - datetime.now(UTC)).total_seconds()))
+                return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
             except (TypeError, ValueError, OverflowError):
-                return fallback
+                return None
+
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        fallback = self._retry_base_seconds * (2**attempt)
+        raw_delay = self._raw_retry_after(response)
+        if raw_delay is None:
+            return fallback
+        return min(10.0, raw_delay)
 
     def _http_client(self) -> httpx.AsyncClient:
         if self._client is None:

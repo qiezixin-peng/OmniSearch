@@ -1,5 +1,4 @@
 import asyncio
-import json
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -15,6 +14,7 @@ from omnisearch.fetchers.scrapling_options import (
 from omnisearch.fetchers.scrapling_options import (
     build_browser_options,
     build_session_fetch_kwargs,
+    build_session_key,
     http_proxy_options,
     response_to_document,
     sanitize_browser_args,
@@ -54,9 +54,10 @@ class ScraplingFetcher(ContentFetcher):
         cdp_session_factory: Callable[..., Any] | None = None,
         secret_resolver: Callable[[str], Any] | None = None,
         disable_gpu: bool = True,
+        disable_background_downloads: bool = False,
         enable_session_pool: bool = True,
         pool_idle_seconds: float = 90.0,
-        pool_max_sessions: int = 2,
+        pool_max_sessions: int = 4,
         pool_max_uses: int = 25,
     ) -> None:
         self._http_fetch = http_fetch
@@ -65,6 +66,7 @@ class ScraplingFetcher(ContentFetcher):
         self._cdp_session_factory = cdp_session_factory
         self._secret_resolver = secret_resolver
         self.disable_gpu = disable_gpu
+        self.disable_background_downloads = disable_background_downloads
         self.enable_session_pool = enable_session_pool
         self.pool_idle_seconds = pool_idle_seconds
         self.pool_max_sessions = pool_max_sessions
@@ -98,18 +100,30 @@ class ScraplingFetcher(ContentFetcher):
         return {Path(key[0]) for key in self._sessions if key and key[0]}
 
     @staticmethod
-    def _sanitize_browser_args(args: Sequence[str], *, disable_gpu: bool) -> list[str]:
-        return sanitize_browser_args(args, disable_gpu=disable_gpu)
+    def _sanitize_browser_args(
+        args: Sequence[str],
+        *,
+        disable_gpu: bool,
+        disable_background_downloads: bool = False,
+    ) -> list[str]:
+        return sanitize_browser_args(
+            args,
+            disable_gpu=disable_gpu,
+            disable_background_downloads=disable_background_downloads,
+        )
 
     def _sanitize_session(self, session: Any, request: FetchRequest) -> None:
         browser_options = getattr(session, "_browser_options", None)
         if not isinstance(browser_options, dict):
             return
         args = browser_options.get("args")
+        if args is None and self.disable_background_downloads:
+            args = []
         if isinstance(args, (list, tuple)):
             browser_options["args"] = self._sanitize_browser_args(
                 args,
                 disable_gpu=self.disable_gpu and request.headless,
+                disable_background_downloads=self.disable_background_downloads,
             )
 
     def _create_session(
@@ -136,22 +150,7 @@ class ScraplingFetcher(ContentFetcher):
 
     @staticmethod
     def _session_key(request: FetchRequest, proxy: Any) -> tuple[Any, ...]:
-        profile = str(Path(request.chrome_user_data_dir or "").expanduser().resolve())
-        proxy_key = json.dumps(proxy, sort_keys=True) if proxy is not None else ""
-        return (
-            profile,
-            proxy_key,
-            request.locale or "",
-            bool(request.headless),
-            bool(request.hide_canvas),
-            bool(request.block_webrtc),
-            bool(request.allow_webgl),
-            bool(request.dns_over_https),
-            bool(request.block_ads),
-            bool(request.record_requests),
-            int(request.max_recorded_requests),
-            max(1, int(request.retries)),
-        )
+        return build_session_key(request, proxy)
 
     @staticmethod
     async def _close_session(entry: _PooledStealthySession) -> None:
@@ -308,8 +307,14 @@ class ScraplingFetcher(ContentFetcher):
                     str(request.url),
                     **self._session_fetch_kwargs(request),
                 )
-            except BaseException:
-                tainted = True
+            except BaseException as error:
+                is_timeout = (
+                    isinstance(error, TimeoutError)
+                    or type(error).__name__ == "TimeoutError"
+                )
+                tainted = not is_timeout or not bool(
+                    getattr(entry.session, "_is_alive", True)
+                )
                 raise
             finally:
                 entry.uses += 1

@@ -29,6 +29,8 @@ class BrowserSearchAdapter(ProviderAdapter):
     wait_after_load_ms = 1_200
     wait_selector: str | None = None
     disable_resources = False
+    load_dom: bool = True
+    blocked_domains: tuple[str, ...] = ()
     prefer_ego_before_camoufox = False
     preferred_backends: tuple[str, ...] = ()
     stop_on_access_denied = False
@@ -123,6 +125,8 @@ class BrowserSearchAdapter(ProviderAdapter):
                                 wait_selector=self.wait_selector,
                                 wait_after_load_ms=self.wait_after_load_ms,
                                 disable_resources=self.disable_resources,
+                                load_dom=self.load_dom,
+                                blocked_domains=self.blocked_domains,
                                 main_content_only=False,
                                 bypass_system_proxy=(
                                     self.managed_browser_bypass_system_proxy
@@ -154,7 +158,7 @@ class BrowserSearchAdapter(ProviderAdapter):
                     candidates = self._filter_candidates(raw_candidates, request, url)
                     parsed_items = await self._prepare_candidates(
                         candidates,
-                        max(request.max_results * 2, 10),
+                        min(len(candidates), request.max_results + 2),
                         base_url=str(document.final_url or url),
                     )
                     if (

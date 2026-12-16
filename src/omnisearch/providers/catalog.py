@@ -1,5 +1,6 @@
 from omnisearch.domain.enums import AdapterReliability, Channel, SourceCategory, SourceRole
 from omnisearch.domain.models import ProviderCapabilities, SourceDefinition
+from omnisearch.providers.catalog_extended import extended_sources
 from omnisearch.providers.registry import SourceRegistry
 
 
@@ -66,20 +67,15 @@ def _source(
     )
 
 
-def default_sources() -> list[SourceDefinition]:
+def _core_web_sources() -> list[SourceDefinition]:
     web = SourceCategory.WEB
-    academic = SourceCategory.ACADEMIC
-    code = SourceCategory.CODE
-    documentation = SourceCategory.DOCUMENTATION
-    community = SourceCategory.COMMUNITY
-    patent = SourceCategory.PATENT
     return [
         _source(
             "brave",
             "Brave Search",
             web,
             SourceRole.DISCOVERY,
-            0,
+            1,
             _adapter(
                 "brave",
                 "brave_api",
@@ -135,7 +131,7 @@ def default_sources() -> list[SourceDefinition]:
             "DuckDuckGo",
             web,
             SourceRole.DISCOVERY,
-            0,
+            1,
             _adapter(
                 "duckduckgo",
                 "duckduckgo_chrome",
@@ -144,6 +140,7 @@ def default_sources() -> list[SourceDefinition]:
                 backend="patchright_chrome+scrapling_chrome+camoufox",
                 capabilities={"web", "news", "images"},
                 date_filter=True,
+                domain_filter=True,
             ),
             _adapter(
                 "duckduckgo",
@@ -153,8 +150,15 @@ def default_sources() -> list[SourceDefinition]:
                 backend="ego_browser",
                 capabilities={"web", "news", "images"},
                 date_filter=True,
+                domain_filter=True,
             ),
         ),
+    ]
+
+
+def _core_code_sources() -> list[SourceDefinition]:
+    code = SourceCategory.CODE
+    return [
         _source(
             "github",
             "GitHub",
@@ -181,6 +185,44 @@ def default_sources() -> list[SourceDefinition]:
                 capabilities={"repository", "code", "issue"},
             ),
         ),
+        _source(
+            "gitlab",
+            "GitLab",
+            code,
+            SourceRole.CODE_HOST,
+            2,
+            _adapter(
+                "gitlab",
+                "gitlab_api",
+                code,
+                Channel.API,
+                backend="gitlab",
+                capabilities={"repository", "code", "issue"},
+                credentials=False,
+                date_filter=True,
+            ),
+        ),
+        _source(
+            "huggingface",
+            "Hugging Face Hub",
+            code,
+            SourceRole.CODE_HOST,
+            1,
+            _adapter(
+                "huggingface",
+                "huggingface_hub_api",
+                code,
+                Channel.API,
+                backend="huggingface_hub",
+                capabilities={"model", "repository", "model_card"},
+            ),
+        ),
+    ]
+
+
+def _core_academic_sources() -> list[SourceDefinition]:
+    academic = SourceCategory.ACADEMIC
+    return [
         _source(
             "arxiv",
             "arXiv",
@@ -276,65 +318,6 @@ def default_sources() -> list[SourceDefinition]:
             ),
         ),
         _source(
-            "stack_exchange",
-            "Stack Exchange",
-            community,
-            SourceRole.COMMUNITY,
-            1,
-            _adapter(
-                "stack_exchange",
-                "stack_exchange_api",
-                community,
-                Channel.API,
-                backend="stack_exchange",
-                capabilities={"question", "answer", "tag"},
-                date_filter=True,
-            ),
-        ),
-        _source(
-            "reddit",
-            "Reddit",
-            community,
-            SourceRole.COMMUNITY,
-            1,
-            _adapter(
-                "reddit",
-                "reddit_praw",
-                community,
-                Channel.API,
-                backend="praw",
-                capabilities={"post", "comment", "community"},
-                credentials=True,
-                date_filter=True,
-            ),
-            _adapter(
-                "reddit",
-                "reddit_browser",
-                community,
-                Channel.BROWSER,
-                backend="patchright_chrome+scrapling_chrome+camoufox+ego_browser",
-                capabilities={"post", "comment", "community"},
-            ),
-            enabled_by_default=False,
-        ),
-        _source(
-            "gitlab",
-            "GitLab",
-            code,
-            SourceRole.CODE_HOST,
-            2,
-            _adapter(
-                "gitlab",
-                "gitlab_api",
-                code,
-                Channel.API,
-                backend="gitlab",
-                capabilities={"repository", "code", "issue"},
-                credentials=False,
-                date_filter=True,
-            ),
-        ),
-        _source(
             "core",
             "CORE",
             academic,
@@ -349,63 +332,6 @@ def default_sources() -> list[SourceDefinition]:
                 capabilities={"paper", "full_text"},
                 credentials=True,
                 date_filter=True,
-            ),
-        ),
-        _source(
-            "x",
-            "X",
-            community,
-            SourceRole.COMMUNITY,
-            1,
-            _adapter(
-                "x",
-                "x_api",
-                community,
-                Channel.API,
-                backend="x_api_v2",
-                capabilities={"post", "author", "conversation", "recent"},
-                credentials=True,
-                date_filter=True,
-            ),
-            _adapter(
-                "x",
-                "x_browser",
-                community,
-                Channel.BROWSER,
-                backend="patchright_chrome+scrapling_chrome+camoufox+ego_browser",
-                capabilities={"post", "author", "conversation", "recent"},
-            ),
-            enabled_by_default=False,
-        ),
-        _source(
-            "hacker_news",
-            "Hacker News",
-            community,
-            SourceRole.COMMUNITY,
-            1,
-            _adapter(
-                "hacker_news",
-                "hacker_news_algolia",
-                community,
-                Channel.API,
-                backend="hn_algolia",
-                capabilities={"story", "comment", "author"},
-                date_filter=True,
-            ),
-        ),
-        _source(
-            "huggingface",
-            "Hugging Face Hub",
-            code,
-            SourceRole.CODE_HOST,
-            1,
-            _adapter(
-                "huggingface",
-                "huggingface_hub_api",
-                code,
-                Channel.API,
-                backend="huggingface_hub",
-                capabilities={"model", "repository", "model_card"},
             ),
         ),
         _source(
@@ -424,145 +350,15 @@ def default_sources() -> list[SourceDefinition]:
                 date_filter=True,
             ),
         ),
-        _source(
-            "rsshub",
-            "RSSHub",
-            web,
-            SourceRole.SPECIALIST,
-            1,
-            _adapter(
-                "rsshub",
-                "rsshub_local",
-                web,
-                Channel.API,
-                backend="rsshub_local",
-                capabilities={"feed", "news", "release", "continuous_monitoring"},
-                concurrency=2,
-            ),
-        ),
-        _source(
-            "internet_archive",
-            "Internet Archive",
-            web,
-            SourceRole.SPECIALIST,
-            1,
-            _adapter(
-                "internet_archive",
-                "internet_archive_api",
-                web,
-                Channel.API,
-                backend="internet_archive_advanced_search",
-                capabilities={"archive", "historical_document", "media", "metadata"},
-            ),
-        ),
-        _source(
-            "youtube",
-            "YouTube",
-            web,
-            SourceRole.SPECIALIST,
-            1,
-            _adapter(
-                "youtube",
-                "youtube_data_api",
-                web,
-                Channel.API,
-                backend="youtube_data_api_v3",
-                capabilities={"video", "channel", "first_party_statement"},
-                credentials=True,
-                date_filter=True,
-            ),
-            _adapter(
-                "youtube",
-                "youtube_yt_dlp",
-                web,
-                Channel.API,
-                backend="yt_dlp",
-                capabilities={"video", "channel", "first_party_statement"},
-                reliability=AdapterReliability.SOURCE_CLIENT,
-            ),
-            _adapter(
-                "youtube",
-                "youtube_browser",
-                web,
-                Channel.BROWSER,
-                backend="patchright_chrome+scrapling_chrome+camoufox+ego_browser",
-                capabilities={"video", "channel", "first_party_statement"},
-            ),
-        ),
-        _source(
-            "bluesky",
-            "Bluesky",
-            community,
-            SourceRole.COMMUNITY,
-            2,
-            _adapter(
-                "bluesky",
-                "bluesky_public_api",
-                community,
-                Channel.API,
-                backend="atproto_public_api",
-                capabilities={"post", "author", "conversation"},
-            ),
-        ),
-        _source(
-            "wikipedia",
-            "Wikipedia",
-            documentation,
-            SourceRole.PRIMARY_INDEX,
-            1,
-            _adapter(
-                "wikipedia",
-                "wikipedia_api",
-                documentation,
-                Channel.API,
-                backend="wikipedia_action_api",
-                capabilities={"documentation", "encyclopedia", "reference", "multilingual"},
-                concurrency=3,
-                reliability=AdapterReliability.PUBLIC_API,
-            ),
-        ),
-        _source(
-            "mdn",
-            "MDN Web Docs",
-            documentation,
-            SourceRole.PRIMARY_INDEX,
-            1,
-            _adapter(
-                "mdn",
-                "mdn_api",
-                documentation,
-                Channel.API,
-                backend="mdn_search_api",
-                capabilities={"documentation", "reference", "web_standards", "api_docs"},
-                concurrency=3,
-                reliability=AdapterReliability.PUBLIC_API,
-            ),
-        ),
-        _source(
-            "google_patents",
-            "Google Patents",
-            patent,
-            SourceRole.SPECIALIST,
-            2,
-            _adapter(
-                "google_patents",
-                "google_patents_chrome",
-                patent,
-                Channel.BROWSER,
-                backend="patchright_chrome+scrapling_chrome+ego_browser+camoufox",
-                capabilities={"patent", "inventor", "assignee", "citation"},
-                date_filter=True,
-            ),
-            _adapter(
-                "google_patents",
-                "google_patents_ego",
-                patent,
-                Channel.BROWSER,
-                backend="ego_browser",
-                capabilities={"patent", "inventor", "assignee", "citation"},
-                date_filter=True,
-            ),
-        ),
+    ]
+
+
+def default_sources() -> list[SourceDefinition]:
+    return [
+        *_core_web_sources(),
+        *_core_code_sources(),
+        *_core_academic_sources(),
+        *extended_sources(_adapter, _source),
     ]
 
 

@@ -27,6 +27,15 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
     managed_browser_proxy_ref = "omnisearch://sticky-proxy"
     solve_cloudflare = False
     disable_resources = True
+    load_dom = False
+    blocked_domains = (
+        "apis.google.com",
+        "ogs.google.com",
+        "play.google.com",
+        "googleadservices.com",
+        "googletagmanager.com",
+        "doubleclick.net",
+    )
     wait_selector = "a h3, #search, #rso"
     wait_after_load_ms = 300
     max_attempts = 2
@@ -277,7 +286,7 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
                 proxy_url = await asyncio.to_thread(self.proxy_url_resolver)
             except Exception:
                 proxy_url = None
-        semaphore = asyncio.Semaphore(3)
+        semaphore = asyncio.Semaphore(6)
         results: list[dict[str, str] | None] = [None] * len(batch)
 
         async def resolve_at(
@@ -288,7 +297,7 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
                 return
             async with semaphore:
                 try:
-                    async with asyncio.timeout(10.0):
+                    async with asyncio.timeout(6.0):
                         results[index] = await self._prepare_item(
                             item, client=client, base_url=resolved_base
                         )
@@ -299,10 +308,10 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
             proxy=proxy_url,
             follow_redirects=False,
             trust_env=False,
-            timeout=5.0,
+            timeout=3.0,
         ) as client:
             try:
-                async with asyncio.timeout(16.0):
+                async with asyncio.timeout(8.0):
                     await asyncio.gather(
                         *(resolve_at(idx, item, client) for idx, item in enumerate(batch))
                     )
