@@ -23,7 +23,8 @@ Supported clients: `claude_code`, `claude_desktop`, `cursor`, `windsurf`, `gemin
 ## Tool Hierarchy & Recommended Workflow
 
 1. **Fast Multi-Source Discovery** (`search`, `search_batch`, `search_sources`)
-   - Start with `list_sources` when you need exact source IDs (`google`, `duckduckgo`, `github`, `arxiv`, `crossref`, `openalex`, `wikipedia`, `mdn`, etc.).
+   - Omitting `sources` in `search` / `search_batch` automatically routes via smart heuristics (web + `github` for code queries, `openalex`/`crossref`/`arxiv` for scholarly queries, and native source matching + query rewriting for `site:` filters).
+   - Start with `list_sources` (or `call_advanced_tool` with common aliases like `web_search`) when you need exact source IDs (`google`, `duckduckgo`, `github`, `arxiv`, `crossref`, `openalex`, `wikipedia`, `mdn`, etc.).
    - Use `search_batch` to issue multilingual queries concurrently, and `merge_search_results` to deduplicate OmniSearch + built-in Agent search/browser discoveries.
 
 2. **Site-Wide URL Discovery** (`map_site`)
