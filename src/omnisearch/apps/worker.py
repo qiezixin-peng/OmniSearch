@@ -14,17 +14,21 @@ from omnisearch.workers import ResearchWorker
 def _write_heartbeat(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "host": socket.gethostname(),
-                "timestamp": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "host": socket.gethostname(),
+                    "timestamp": time.time(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 async def _heartbeat(path: Path, interval: float = 5.0) -> None:
@@ -73,7 +77,10 @@ async def serve(poll_interval: float, heartbeat_file: Path | None = None) -> Non
             heartbeat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await heartbeat_task
-            heartbeat_file.unlink(missing_ok=True)
+            if heartbeat_file is not None:
+                heartbeat_file.unlink(missing_ok=True)
+                for temp_file in heartbeat_file.parent.glob(f"{heartbeat_file.name}.*.tmp"):
+                    temp_file.unlink(missing_ok=True)
         await runtime.aclose()
 
 

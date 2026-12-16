@@ -367,3 +367,81 @@ async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
             FetchRequest(url="https://example.com/archive.zip", mode=FetchMode.HTTP)
         )
         assert fetched.raw_bytes is None
+
+
+@pytest.mark.asyncio
+async def test_origin_profile_sharing_link_cap_and_garbage_rejection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+
+    class SequenceFetcher(FakeFetcher):
+        def __init__(self, responses: list[FetchedDocument]) -> None:
+            super().__init__()
+            self._responses = list(responses)
+
+        async def fetch(self, request: FetchRequest) -> FetchedDocument:
+            self.requests.append(request)
+            return self._responses.pop(0)
+
+    many_links = "".join(f'<a href="https://docs.example.com/p-{i}">L{i}</a>' for i in range(130))
+    good_html = (
+        "<html><head><title>Real Docs</title></head><body><article>"
+        + ("Substantive technical specification paragraph. " * 12)
+        + many_links
+        + "</article></body></html>"
+    )
+    chrome = SequenceFetcher(
+        [
+            FetchedDocument(
+                url="https://docs.example.com/a", final_url="https://docs.example.com/a",
+                mode=FetchMode.CHROME_MANAGED, status_code=200, content_type="text/html",
+                markdown="", raw_html=good_html,
+            ),
+            FetchedDocument(
+                url="https://docs.example.com/b?x=2", final_url="https://docs.example.com/b?x=2",
+                mode=FetchMode.CHROME_MANAGED, status_code=200, content_type="text/html",
+                markdown="", raw_html=good_html,
+            ),
+        ]
+    )
+    service = DocumentAcquisitionService(
+        FakeFetcher(error=RuntimeError("http blocked")), chrome,
+        FakeFetcher(error=AssertionError("ego should not be reached")), tmp_path,
+    )
+    doc_a = await service.fetch(AcquisitionRequest(url="https://DOCS.Example.com/a"))
+    doc_b = await service.fetch(AcquisitionRequest(url="https://docs.example.com/b?x=2"))
+    assert chrome.requests[0].chrome_user_data_dir == chrome.requests[1].chrome_user_data_dir
+    assert len(doc_a.metadata["links"]) == 100 and len(doc_b.metadata["links"]) == 100
+
+    for bad_url, bad_html in (
+        (
+            "https://example.com/cf",
+            "<html><title>Just a moment...</title>"
+            "<body><div class='cf-turnstile'>Checking your browser</div></body></html>",
+        ),
+        (
+            "https://accounts.google.com/v3/signin/identifier",
+            "<html><title>Sign in</title><body><p>Sign in to continue</p></body></html>",
+        ),
+        (
+            "https://example.com/docs/",
+            "<html><body><div id='app'>Loading...</div>"
+            "<script>window.$docsify={name:'docs'};</script></body></html>",
+        ),
+    ):
+        bad_service = DocumentAcquisitionService(
+            FakeFetcher(result=FetchedDocument(
+                url=bad_url, final_url=bad_url, mode=FetchMode.HTTP, status_code=200,
+                content_type="text/html", markdown="", raw_html=bad_html,
+            )),
+            FakeFetcher(error=RuntimeError("chrome failed")),
+            FakeFetcher(error=RuntimeError("ego failed")),
+            tmp_path,
+        )
+        with pytest.raises(Exception, match="anti-bot challenge, login wall, or unrendered shell"):
+            await bad_service.fetch(AcquisitionRequest(url=bad_url))
+
+
+async def _noop() -> None:
+    return None

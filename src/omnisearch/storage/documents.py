@@ -1,6 +1,10 @@
 import hashlib
 import re
+from contextlib import suppress
 from datetime import UTC, datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 from uuid import UUID, uuid4
 
 from pydantic import Field
@@ -52,93 +56,115 @@ class DocumentRepository:
             raise ValueError("research_id and result_id must be provided together")
         content_hash = hashlib.sha256(document.text.encode("utf-8")).hexdigest()
         canonical_url = str(document.final_url)
-        with self.database.session_factory.begin() as session:
-            row = session.scalar(
-                select(DocumentRow).where(DocumentRow.canonical_url == canonical_url)
-            )
-            if row is None:
-                row = DocumentRow(
-                    id=str(uuid4()), canonical_url=canonical_url, created_at=datetime.now(UTC)
+        created_object_path: Path | None = None
+        try:
+            with self.database.session_factory.begin() as session:
+                row = session.scalar(
+                    select(DocumentRow).where(DocumentRow.canonical_url == canonical_url)
                 )
-                session.add(row)
-                session.flush()
-            existing = session.scalar(
-                select(DocumentVersionRow).where(
-                    DocumentVersionRow.document_id == row.id,
-                    DocumentVersionRow.content_hash == content_hash,
-                )
-            )
-            if existing is not None:
-                count = session.scalar(
-                    select(func.count(DocumentChunkRow.id)).where(
-                        DocumentChunkRow.version_id == existing.id
+                if row is None:
+                    row = DocumentRow(
+                        id=str(uuid4()), canonical_url=canonical_url, created_at=datetime.now(UTC)
+                    )
+                    session.add(row)
+                    session.flush()
+                existing = session.scalar(
+                    select(DocumentVersionRow).where(
+                        DocumentVersionRow.document_id == row.id,
+                        DocumentVersionRow.content_hash == content_hash,
                     )
                 )
-                self._link_result(
-                    session,
-                    research_id,
-                    result_id,
-                    row.id,
-                    existing.id,
-                )
-                return StoredDocument(
-                    document_id=UUID(row.id),
-                    version_id=UUID(existing.id),
-                    content_hash=content_hash,
-                    chunks=int(count or 0),
-                    reused_version=True,
-                    object_uri=existing.object_uri,
-                )
-            version_id = uuid4()
-            object_uri = None
-            if self.object_store is not None:
-                object_uri = self.object_store.put_text(
-                    f"documents/{row.id}/{content_hash}.md",
-                    document.text,
-                    "text/markdown; charset=utf-8",
-                )
-            session.add(
-                DocumentVersionRow(
+                if existing is not None:
+                    count = session.scalar(
+                        select(func.count(DocumentChunkRow.id)).where(
+                            DocumentChunkRow.version_id == existing.id
+                        )
+                    )
+                    self._link_result(
+                        session,
+                        research_id,
+                        result_id,
+                        row.id,
+                        existing.id,
+                    )
+                    return StoredDocument(
+                        document_id=UUID(row.id),
+                        version_id=UUID(existing.id),
+                        content_hash=content_hash,
+                        chunks=int(count or 0),
+                        reused_version=True,
+                        object_uri=existing.object_uri,
+                    )
+                version_id = uuid4()
+                version_row = DocumentVersionRow(
                     id=str(version_id),
                     document_id=row.id,
                     content_hash=content_hash,
                     final_url=canonical_url,
                     content_type=document.content_type,
                     acquisition_mode=document.acquisition_mode,
-                    object_uri=object_uri,
+                    object_uri=None,
                     text=document.text,
                     pages=document.pages,
                     metadata_json=document.metadata,
                     fetched_at=datetime.now(UTC),
                 )
-            )
-            session.flush()
-            chunks = self._chunks(document.text)
-            session.add_all(
-                DocumentChunkRow(
-                    id=str(uuid4()),
-                    version_id=str(version_id),
-                    ordinal=ordinal,
-                    text=text,
-                    start_offset=start,
-                    end_offset=end,
+                session.add(version_row)
+                session.flush()
+                chunks = self._chunks(document.text)
+                session.add_all(
+                    DocumentChunkRow(
+                        id=str(uuid4()),
+                        version_id=str(version_id),
+                        ordinal=ordinal,
+                        text="",
+                        start_offset=start,
+                        end_offset=end,
+                    )
+                    for ordinal, (_text, start, end) in enumerate(chunks)
                 )
-                for ordinal, (text, start, end) in enumerate(chunks)
-            )
-            self._link_result(
-                session,
-                research_id,
-                result_id,
-                row.id,
-                str(version_id),
-            )
-            return StoredDocument(
-                document_id=UUID(row.id),
-                version_id=version_id,
-                content_hash=content_hash,
-                chunks=len(chunks),
-                object_uri=object_uri,
-            )
+                self._link_result(
+                    session,
+                    research_id,
+                    result_id,
+                    row.id,
+                    str(version_id),
+                )
+                session.flush()
+                object_uri = None
+                if self.object_store is not None:
+                    object_key = f"documents/{row.id}/{content_hash}.md"
+                    store_root = getattr(self.object_store, "root", None)
+                    pre_existed = (
+                        isinstance(store_root, Path) and (store_root / object_key).exists()
+                    )
+                    object_uri = self.object_store.put_text(
+                        object_key,
+                        document.text,
+                        "text/markdown; charset=utf-8",
+                    )
+                    if not pre_existed and object_uri.startswith("file:"):
+                        parsed_uri = urlsplit(object_uri)
+                        netloc = (
+                            ""
+                            if parsed_uri.netloc in {"", "localhost"}
+                            else f"//{parsed_uri.netloc}"
+                        )
+                        created_object_path = Path(url2pathname(f"{netloc}{parsed_uri.path}"))
+                    version_row.object_uri = object_uri
+                return StoredDocument(
+                    document_id=UUID(row.id),
+                    version_id=version_id,
+                    content_hash=content_hash,
+                    chunks=len(chunks),
+                    object_uri=object_uri,
+                )
+        except BaseException:
+            if created_object_path is not None:
+                with suppress(OSError):
+                    created_object_path.unlink(missing_ok=True)
+                    created_object_path.parent.rmdir()
+            raise
 
     @staticmethod
     def _link_result(
@@ -209,7 +235,11 @@ class DocumentRepository:
                 "chunks": [
                     {
                         "ordinal": chunk.ordinal,
-                        "text": chunk.text,
+                        "text": (
+                            version.text[chunk.start_offset : chunk.end_offset]
+                            if version.text
+                            else chunk.text
+                        ),
                         "start_offset": chunk.start_offset,
                         "end_offset": chunk.end_offset,
                     }
@@ -269,7 +299,7 @@ class DocumentRepository:
                 .join(DocumentRow, DocumentRow.id == DocumentVersionRow.document_id)
                 .where(
                     or_(
-                        *(func.lower(DocumentChunkRow.text).contains(token) for token in tokens)
+                        *(func.lower(DocumentVersionRow.text).contains(token) for token in tokens)
                     )
                 )
             )
@@ -278,11 +308,18 @@ class DocumentRepository:
                     ResultDocumentRow.research_id == str(research_id)
                 )
                 statement = statement.where(DocumentVersionRow.id.in_(version_ids))
-            rows = session.execute(statement.limit(500)).all()
+            rows = session.execute(statement.limit(1500)).all()
             matches = []
             for chunk, version, document in rows:
-                lowered = chunk.text.lower()
+                chunk_text = (
+                    version.text[chunk.start_offset : chunk.end_offset]
+                    if version.text
+                    else chunk.text
+                )
+                lowered = chunk_text.lower()
                 matched = [token for token in tokens if token in lowered]
+                if not matched:
+                    continue
                 occurrences = sum(lowered.count(token) for token in matched)
                 matches.append(
                     {
@@ -292,7 +329,7 @@ class DocumentRepository:
                         "ordinal": chunk.ordinal,
                         "start_offset": chunk.start_offset,
                         "end_offset": chunk.end_offset,
-                        "text": chunk.text,
+                        "text": chunk_text,
                         "matched_terms": matched,
                         "score": len(matched) * 10 + occurrences,
                     }

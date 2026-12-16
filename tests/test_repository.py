@@ -87,3 +87,125 @@ def test_relevance_prefers_domain_terms_over_generic_ai_title() -> None:
 
     assert relevant > irrelevant
     assert {"suno", "audio", "watermark", "detection", "localization"} <= terms
+
+
+def test_persist_search_response_compacts_occurrences_and_discoveries() -> None:
+    from uuid import uuid4
+
+    from omnisearch.core.planning import PlannedQuery, PlannedSubQuestion, ResearchPlan
+    from omnisearch.domain.enums import Channel, SourceCategory
+    from omnisearch.domain.models import ResearchBudget, ResearchCreate, SearchResult
+    from omnisearch.services.search_models import MergedSearchResult, QuickSearchResponse
+
+    database = Database("sqlite+pysqlite:///:memory:")
+    database.create_schema()
+    repo = SqlResearchRepository(database)
+    coordinator = ResearchCoordinator(repo)
+    task = coordinator.create(ResearchCreate(question="Test compact payload persistence"))
+    sq_id = uuid4()
+    query_id = uuid4()
+    repo.apply_plan(
+        task.id,
+        ResearchPlan(
+            question=task.question,
+            original_language="en",
+            sub_questions=[
+                PlannedSubQuestion(
+                    id=sq_id,
+                    objective="Find papers",
+                    categories={SourceCategory.ACADEMIC},
+                    evidence_requirements=["original paper"],
+                )
+            ],
+            queries=[
+                PlannedQuery(
+                    id=query_id,
+                    sub_question_id=sq_id,
+                    language="en",
+                    query="suno audio watermark",
+                    sources=["arxiv", "google"],
+                    purpose="primary verification",
+                )
+            ],
+            budget=ResearchBudget(),
+        ),
+    )
+
+    primary = SearchResult(
+        source_id="arxiv",
+        adapter_id="arxiv_api",
+        channel=Channel.API,
+        result_type="paper",
+        title="Audio Watermarking Paper",
+        url="https://arxiv.org/abs/2501.00001",
+        raw_payload={"abstract": "verbose upstream metadata", "extra": [1, 2, 3]},
+    )
+    secondary = SearchResult(
+        source_id="google",
+        adapter_id="google_browser",
+        channel=Channel.BROWSER,
+        result_type="web",
+        title="Audio Watermarking Paper",
+        url="https://arxiv.org/abs/2501.00001",
+        raw_payload={"huge_html_blob": "x" * 1000},
+    )
+    repo.persist_search_response(
+        query_id,
+        QuickSearchResponse(
+            query="suno audio watermark",
+            results=[
+                MergedSearchResult(
+                    canonical_key="arxiv:2501.00001",
+                    primary=primary,
+                    occurrences=[primary, secondary],
+                )
+            ],
+            failures=[],
+        ),
+    )
+
+    from sqlalchemy import select
+
+    from omnisearch.storage.tables import SearchResultRow
+
+    with database.session_factory() as session:
+        row = session.scalar(select(SearchResultRow))
+        assert row is not None
+        assert row.raw_payload["primary"] == {
+            "abstract": "verbose upstream metadata",
+            "extra": [1, 2, 3],
+        }
+        assert len(row.raw_payload["occurrences"]) == 2
+        for occ in row.raw_payload["occurrences"]:
+            assert set(occ.keys()) == {
+                "id",
+                "source_id",
+                "adapter_id",
+                "channel",
+                "result_type",
+                "title",
+                "url",
+            }
+            assert "raw_payload" not in occ
+        assert row.raw_payload["discoveries"][str(query_id)] == [
+            {
+                "source_id": "arxiv",
+                "adapter_id": "arxiv_api",
+                "channel": "api",
+                "url": "https://arxiv.org/abs/2501.00001",
+            },
+            {
+                "source_id": "google",
+                "adapter_id": "google_browser",
+                "channel": "browser",
+                "url": "https://arxiv.org/abs/2501.00001",
+            },
+        ]
+
+    coverage = repo.evidence_coverage(task.id)
+    assert coverage[sq_id]["sources"] == {"arxiv", "google"}
+    assert coverage[sq_id]["channels"] == {"api", "browser"}
+    candidates = repo.acquisition_candidates(task.id, limit=5)
+    assert len(candidates) == 1
+    assert candidates[0]["url"] == "https://arxiv.org/abs/2501.00001"
+    database.engine.dispose()

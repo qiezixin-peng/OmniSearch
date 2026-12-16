@@ -51,6 +51,36 @@ class AcquisitionError(RuntimeError):
     pass
 
 
+def _is_garbage_interstitial(title: str | None, text: str, raw_html: str, final_url: str) -> bool:
+    haystack = f"{title or ''}\n{text}\n{raw_html[:30000]}".lower()
+    url_lower = final_url.lower()
+    path_segments = [seg for seg in urlsplit(final_url).path.lower().split("/") if seg]
+    if len(text) < 600 and (
+        any(
+            marker in haystack
+            for marker in (
+                "verify you are human",
+                "checking your browser",
+                "attention required! | cloudflare",
+            )
+        )
+        or (
+            "just a moment" in haystack
+            and any(marker in haystack for marker in ("cf-chl-", "cf-turnstile", "cloudflare"))
+        )
+    ):
+        return True
+    if len(text) < 250 and (
+        (
+            ("accounts.google.com/" in url_lower or "accounts.google.com/" in haystack)
+            and ("signin" in url_lower or "signin" in haystack or "sign in" in haystack)
+        )
+        or ("login" in path_segments and ("sign in" in haystack or "log in" in haystack))
+    ):
+        return True
+    return len(text) < 200 and "window.$docsify" in raw_html.lower()
+
+
 class DocumentAcquisitionService:
     def __init__(
         self,
@@ -94,7 +124,8 @@ class DocumentAcquisitionService:
             try:
                 profile = None
                 if mode is FetchMode.CHROME_MANAGED:
-                    digest = hashlib.sha256(url.encode()).hexdigest()[:16]
+                    host = (urlsplit(url).hostname or "default").lower()
+                    digest = hashlib.sha256(host.encode("utf-8")).hexdigest()[:16]
                     profile = str(self.chrome_profile_root / digest)
                 fetched = await fetcher.fetch(
                     FetchRequest(
@@ -145,6 +176,7 @@ class DocumentAcquisitionService:
                     links = list(fetched.metadata.get("links") or [])
                     if not links and fetched.raw_html:
                         links = extract_links(fetched.raw_html, str(fetched.final_url))
+                    links = links[:100]
                 else:
                     text, metadata = (
                         extract_html(fetched.raw_html or "", fetched.markdown)
@@ -152,9 +184,19 @@ class DocumentAcquisitionService:
                         else (fetched.markdown.strip(), {})
                     )
                     links = (
-                        extract_links(fetched.raw_html, str(fetched.final_url))
+                        extract_links(fetched.raw_html, str(fetched.final_url))[:100]
                         if fetched.raw_html
                         else []
+                    )
+                if _is_garbage_interstitial(
+                    metadata.get("title") or fetched.metadata.get("title"),
+                    text,
+                    fetched.raw_html or "",
+                    str(fetched.final_url),
+                ):
+                    raise AcquisitionError(
+                        "extracted content is an anti-bot challenge, login wall, "
+                        "or unrendered shell"
                     )
                 if len(text) < command.min_content_chars:
                     raise AcquisitionError("extracted content is too short")

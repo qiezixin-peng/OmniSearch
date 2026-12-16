@@ -7,11 +7,73 @@ from opentelemetry import metrics, trace
 
 _lock = Lock()
 _configured = False
+_NOISY_WARNING_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "trafilatura",
+    "trafilatura.core",
+    "trafilatura.utils",
+    "urllib3",
+)
+
+
+class _OAuthWellKnownAccessFilter(logging.Filter):
+    """Suppress noisy OAuth well-known probe lines from uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        return "/.well-known/oauth-protected-resource" not in message
+
+
+class _ProactorDisconnectNoiseFilter(logging.Filter):
+    """Suppress Windows Proactor _call_connection_lost socket shutdown disconnect noise."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        if "_call_connection_lost" not in message:
+            return True
+        if "10053" in message or "10054" in message:
+            return False
+        if record.exc_info and len(record.exc_info) >= 2:
+            exc = record.exc_info[1]
+            if isinstance(exc, (ConnectionAbortedError, ConnectionResetError)):
+                code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+                exc_text = str(exc)
+                if (
+                    code in {10053, 10054}
+                    or "10053" in exc_text
+                    or "10054" in exc_text
+                    or not exc_text
+                ):
+                    return False
+        return True
+
+
+def _ensure_filter(logger: logging.Logger, filter_cls: type[logging.Filter]) -> None:
+    if not any(isinstance(existing, filter_cls) for existing in logger.filters):
+        logger.addFilter(filter_cls())
+
+
+def _configure_logger_noise() -> None:
+    for name in _NOISY_WARNING_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    scrapling_logger = logging.getLogger("scrapling")
+    scrapling_logger.setLevel(logging.WARNING)
+    scrapling_logger.propagate = False
+    _ensure_filter(logging.getLogger("uvicorn.access"), _OAuthWellKnownAccessFilter)
+    _ensure_filter(logging.getLogger("asyncio"), _ProactorDisconnectNoiseFilter)
 
 
 def configure_observability(service_name: str = "omnisearch", endpoint: str | None = None) -> None:
     global _configured
     with _lock:
+        _configure_logger_noise()
         if _configured:
             return
         logging.basicConfig(level=logging.INFO, format="%(message)s")

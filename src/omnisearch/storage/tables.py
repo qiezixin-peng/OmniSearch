@@ -70,26 +70,6 @@ class ResearchEventRow(Base):
     __table_args__ = (UniqueConstraint("research_id", "sequence"),)
 
 
-class SearchSourceRow(Base):
-    __tablename__ = "search_sources"
-
-    source_id: Mapped[str] = mapped_column(String(80), primary_key=True)
-    category: Mapped[str] = mapped_column(String(30))
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    terms_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
-
-
-class SourceAdapterRow(Base):
-    __tablename__ = "source_adapters"
-
-    adapter_id: Mapped[str] = mapped_column(String(100), primary_key=True)
-    source_id: Mapped[str] = mapped_column(ForeignKey("search_sources.source_id"), index=True)
-    channel: Mapped[str] = mapped_column(String(20))
-    capabilities: Mapped[dict] = mapped_column(JSON)
-    max_concurrency: Mapped[int] = mapped_column(Integer, default=1)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-
-
 class ProviderAttemptRow(Base):
     __tablename__ = "provider_attempts"
 
