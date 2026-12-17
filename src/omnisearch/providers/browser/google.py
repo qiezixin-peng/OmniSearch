@@ -9,7 +9,18 @@ from lxml import html
 
 from omnisearch.domain.models import SearchRequest
 from omnisearch.fetchers import ContentFetcher, FetchMode
+from omnisearch.network.sticky_proxy_config import classify_route_region
 from omnisearch.providers.browser.base import BrowserSearchAdapter
+
+_REGIONAL_GOOGLE_HOSTS: dict[str, tuple[str, ...]] = {
+    "jp": ("www.google.co.jp", "www.google.com", "www.google.com.hk"),
+    "kr": ("www.google.co.jp", "www.google.com", "www.google.com.hk"),
+    "hk": ("www.google.com.hk", "www.google.co.jp", "www.google.com"),
+    "tw": ("www.google.com.tw", "www.google.co.jp", "www.google.com"),
+    "sg": ("www.google.com.sg", "www.google.com", "www.google.co.jp"),
+    "us": ("www.google.com", "www.google.co.jp", "www.google.com.hk"),
+    "eu": ("www.google.com", "www.google.co.jp", "www.google.com.hk"),
+}
 
 
 class GoogleBrowserAdapter(BrowserSearchAdapter):
@@ -18,23 +29,14 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
     # Bind Google sessions cleanly per sticky proxy egress without switching
     # backends when one regional frontend returns an access challenge.
     access_denied_cooldown_seconds = 21_600.0
-    preferred_backends = (
-        "scrapling_chrome",
-        "patchright_chrome",
-        "ego_browser",
-        "camoufox",
-    )
+    preferred_backends = ("scrapling_chrome", "patchright_chrome", "ego_browser", "camoufox")
     managed_browser_proxy_ref = "omnisearch://sticky-proxy"
     solve_cloudflare = False
     disable_resources = True
     load_dom = False
     blocked_domains = (
-        "apis.google.com",
-        "ogs.google.com",
-        "play.google.com",
-        "googleadservices.com",
-        "googletagmanager.com",
-        "doubleclick.net",
+        "apis.google.com", "ogs.google.com", "play.google.com",
+        "googleadservices.com", "googletagmanager.com", "doubleclick.net",
     )
     wait_selector = "a h3, #search, #rso"
     wait_after_load_ms = 300
@@ -78,6 +80,32 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
             (primary, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
             (text_only, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
         ]
+
+    def _resolve_attempt_url(
+        self,
+        url: str,
+        request: SearchRequest,
+        *,
+        mode: FetchMode,
+        route: str | None,
+        used_urls: set[str],
+    ) -> str:
+        if mode is not FetchMode.CHROME_MANAGED or not route or "udm=14" in url:
+            return url
+        standard = {
+            self._search_url_for_host(request, h)
+            for h in ("www.google.com", "www.google.com.hk", "www.google.co.jp")
+        }
+        if url not in standard:
+            return url
+        hosts = _REGIONAL_GOOGLE_HOSTS.get(classify_route_region(route))
+        if not hosts:
+            return url
+        for host in hosts:
+            candidate = self._search_url_for_host(request, host)
+            if candidate not in used_urls:
+                return candidate
+        return url
 
     def _search_url(self, request: SearchRequest) -> str:
         return self._search_url_for_host(request, "www.google.com")

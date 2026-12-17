@@ -49,7 +49,7 @@ class PatchrightFetcher(ContentFetcher):
         disable_background_downloads: bool = False,
         secret_resolver: Callable[[str], Any] | None = None,
         enable_pool: bool = True,
-        pool_idle_seconds: float = 90.0,
+        pool_idle_seconds: float = 300.0,
         pool_max_contexts: int = 4,
         pool_max_uses: int = 25,
     ) -> None:

@@ -2,6 +2,15 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.4.1 — 2026-12-17
+
+### Fixed & Improved
+
+- **Google 代理区域自适应域名、浏览器池保活与 Linux CI 修复**：
+  1. `GoogleBrowserAdapter` 根据 `StickyProxyManager` 当前出口地区动态匹配首选前端域名（如日本/韩国节点优先直连 `www.google.co.jp`、香港节点优先 `www.google.com.hk`、台湾/新加坡/美欧节点分别匹配对应前端），避免日区/美区出口首跳固定打向 `.hk` 引起的冷启动超时，并在代理轮换后自动切换未尝试的备用域名。
+  2. 将默认浏览器会话池空闲保活时间（`OMNISEARCH_BROWSER_POOL_IDLE_SECONDS`）由 `90s` 延长至 `300s`，减少多轮研究间隙的冷启动惩罚。
+  3. 修复 `tests/services/test_interact.py` 中 POSIX `file://` URI 解码（改用 `url2pathname(urlsplit(raw_uri).path)`），消除 GitHub Actions Linux CI 与每周定期巡检的前导 `/` 丢失故障。
+
 ## 0.4.0 — 2026-12-16
 
 ### Added & Changed

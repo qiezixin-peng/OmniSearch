@@ -1132,3 +1132,46 @@ async def test_google_passes_load_dom_false_blocked_domains_and_caps_prepare(
     assert "apis.google.com" in seen_requests[0].blocked_domains
     assert goto_client_kwargs[0]["timeout"] == 3.0
     assert resolved_count == 5
+
+
+@pytest.mark.asyncio
+async def test_google_browser_matches_search_host_to_active_proxy_region() -> None:
+    current = ["[TAGMeta] 🇯🇵 日本 03丨1x JP"]
+    seen_urls: list[str] = []
+
+    class NamedFetcher(ContentFetcher):
+        backend_name = "scrapling_chrome"
+
+        async def fetch(self, request):
+            seen_urls.append(str(request.url))
+            if len(seen_urls) == 1:
+                current[0] = "[TAGMeta] 🇺🇸 美国 01"
+                raise TimeoutError("timed out")
+            return FetchedDocument(
+                url=request.url,
+                final_url=request.url,
+                mode=request.mode,
+                status_code=200,
+                markdown="Results",
+                raw_html=(
+                    "<html><body><div class='g'>"
+                    "<a href='https://example.org/jp-ok'><h3>Result Title</h3></a>"
+                    "<div class='VwiC3b'>Matched snippet</div></div></body></html>"
+                ),
+                metadata={"engine": "fake"},
+            )
+
+    adapter = GoogleBrowserAdapter(
+        chrome_fetcher=NamedFetcher(),
+        ego_fetcher=FakeFetcher(""),
+        chrome_user_data_dir="C:/dedicated",
+        route_identity=lambda: current[0],
+    )
+    req = SearchRequest(query_id=uuid4(), query="mechanical keyboard", max_results=3)
+
+    results = [item async for item in adapter.search(req)]
+
+    assert [str(item.url) for item in results] == ["https://example.org/jp-ok"]
+    assert seen_urls[0].startswith("https://www.google.co.jp/search?")
+    assert seen_urls[1].startswith("https://www.google.com/search?")
+    assert seen_urls[0] != seen_urls[1]

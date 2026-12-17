@@ -88,6 +88,7 @@ class BrowserSearchAdapter(ProviderAdapter):
         attempt_count = 0
         document = None
         parsed_items: list[dict[str, str]] = []
+        used_urls: set[str] = set()
         attempts = list(self._attempts(request))
         for attempt_index, (url, fetcher, mode) in enumerate(attempts, start=1):
             attempt_count = attempt_index
@@ -102,10 +103,19 @@ class BrowserSearchAdapter(ProviderAdapter):
                 else nullcontext()
             )
             profile_dir: str | None = None
+            active_route: str | None = None
             try:
                 if mode is FetchMode.CHROME_MANAGED:
                     async with asyncio.timeout(12):
-                        profile_dir = await self._managed_profile_dir()
+                        profile_dir, active_route = await self._resolve_managed_profile()
+                url = self._resolve_attempt_url(
+                    url,
+                    request,
+                    mode=mode,
+                    route=active_route,
+                    used_urls=used_urls,
+                )
+                used_urls.add(url)
                 with lease_cm:
                     async with asyncio.timeout((fetch_timeout_ms + 3_000) / 1_000):
                         document = await fetcher.fetch(
@@ -296,8 +306,18 @@ class BrowserSearchAdapter(ProviderAdapter):
             return self.slow_backend_timeout_ms
         return self.attempt_timeout_ms
 
-    async def _managed_profile_dir(self) -> str:
-        """Bind cookies and browser storage to the stable proxy egress."""
+    def _resolve_attempt_url(
+        self,
+        url: str,
+        request: SearchRequest,
+        *,
+        mode: FetchMode,
+        route: str | None,
+        used_urls: set[str],
+    ) -> str:
+        return url
+
+    async def _resolve_managed_profile(self) -> tuple[str, str | None]:
         route = None
         if self.route_identity is not None:
             try:
@@ -305,9 +325,14 @@ class BrowserSearchAdapter(ProviderAdapter):
             except Exception:
                 route = None
         if not route:
-            return str(Path(self.chrome_user_data_dir) / "default")
+            return str(Path(self.chrome_user_data_dir) / "default"), None
         route_key = hashlib.sha256(route.encode("utf-8")).hexdigest()[:16]
-        return str(Path(self.chrome_user_data_dir) / route_key)
+        return str(Path(self.chrome_user_data_dir) / route_key), route
+
+    async def _managed_profile_dir(self) -> str:
+        """Bind cookies and browser storage to the stable proxy egress."""
+        profile_dir, _ = await self._resolve_managed_profile()
+        return profile_dir
 
     @staticmethod
     def _backend_name(fetcher: ContentFetcher, mode: FetchMode) -> str:

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -182,7 +183,7 @@ async def test_ego_interact_keeps_session_and_closes_cleanly(tmp_path: Path, mon
 
     async def runner(args):
         raw_uri = json.loads(args[3].removeprefix("await import(").rstrip(")"))
-        calls.append(Path(raw_uri.removeprefix("file:///")).read_text(encoding="utf-8"))
+        calls.append(Path(url2pathname(urlsplit(raw_uri).path)).read_text(encoding="utf-8"))
         payload = {
             "taskSpaceId": 88, "finalUrl": "https://example.com/search?q=audio",
             "title": "Search Results", "contentType": "text/html",

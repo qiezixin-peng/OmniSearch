@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     browser_headless: bool = True
     browser_disable_gpu: bool = True
     browser_disable_background_downloads: bool = True
-    browser_pool_idle_seconds: float = Field(default=90.0, gt=0)
+    browser_pool_idle_seconds: float = Field(default=300.0, gt=0)
     browser_pool_max_sessions: int = Field(default=4, ge=1, le=16)
     patchright_channel: str = "chrome"
     camoufox_enabled: bool = True
