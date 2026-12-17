@@ -31,6 +31,7 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Report Issue Triage failure diagnostics
+        timeout-minutes: 3
         shell: bash
         env:
           ISSUE_NUMBER: ${{ github.event.issue.number }}

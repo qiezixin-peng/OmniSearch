@@ -46,6 +46,11 @@ def test_ci_workflow_triggers_permissions_timeouts_and_error_reporting() -> None
         if "run" in step:
             assert "::error" in step["run"], f"Step {step.get('name')} must emit ::error on failure"
 
+    commands = "\n".join(step.get("run", "") for step in steps)
+    assert 'python -m pip install -e ".[dev]"' in commands
+    assert "ruff check src tests" in commands
+    assert "pytest -q" in commands
+
 
 def test_scheduled_health_workflow_guards_external_deps_and_alerts() -> None:
     wf = _load_workflow("scheduled-health.yml")
@@ -64,18 +69,29 @@ def test_scheduled_health_workflow_guards_external_deps_and_alerts() -> None:
         if "run" in step:
             assert "::error" in step["run"]
 
+    health_commands = "\n".join(step.get("run", "") for step in health_job["steps"])
+    assert 'run_step "ruff check src tests" ruff check src tests' in health_commands
+    assert 'run_step "pytest -q" pytest -q' in health_commands
+
     report_alert = wf["jobs"]["report-alert"]
     assert report_alert["needs"] == "health-check"
     assert report_alert["permissions"] == {"issues": "write", "contents": "read"}
     assert report_alert["uses"] == (
         "qiezixin-peng/automation-kit/.github/workflows/ops-alert-upsert.yml@main"
     )
+    assert report_alert["with"]["alert_key"] == "omnisearch-weekly-health"
+    assert "needs.health-check.outputs.status == 'success'" in report_alert["with"]["check_status"]
+    assert "github.run_id" in report_alert["with"]["run_url"]
 
     alert_failure = wf["jobs"]["report-alert-failure"]
     assert alert_failure["needs"] == "report-alert"
     assert "needs.report-alert.result == 'failure'" in alert_failure["if"]
     assert isinstance(alert_failure["timeout-minutes"], int)
     assert alert_failure["timeout-minutes"] > 0
+    assert all(
+        isinstance(step.get("timeout-minutes"), int) and step["timeout-minutes"] > 0
+        for step in alert_failure["steps"]
+    )
     assert any("::error" in step.get("run", "") for step in alert_failure["steps"])
 
 
@@ -93,12 +109,18 @@ def test_issue_triage_workflow_supports_dispatch_and_failure_diagnostics() -> No
     assert triage_job["uses"] == (
         "qiezixin-peng/automation-kit/.github/workflows/issue-triage.yml@main"
     )
+    assert triage_job["with"]["stage"] == "maintenance"
+    assert triage_job["with"]["project_url"] == "https://github.com/users/qiezixin-peng/projects/1"
     assert triage_job["secrets"] == "inherit"
 
     diag_job = wf["jobs"]["triage-failure-diagnostics"]
     assert diag_job["needs"] == "triage"
     assert "needs.triage.result == 'failure'" in diag_job["if"]
     assert isinstance(diag_job["timeout-minutes"], int) and diag_job["timeout-minutes"] > 0
+    assert all(
+        isinstance(step.get("timeout-minutes"), int) and step["timeout-minutes"] > 0
+        for step in diag_job["steps"]
+    )
     assert any("::error" in step.get("run", "") for step in diag_job["steps"])
 
     verify_job = wf["jobs"]["triage-dispatch-verify"]
@@ -110,3 +132,12 @@ def test_issue_triage_workflow_supports_dispatch_and_failure_diagnostics() -> No
     assert verify_step["with"]["retries"] == 3
     assert "core.error(" in verify_step["with"]["script"]
     assert "core.setFailed(" in verify_step["with"]["script"]
+
+
+def test_ci_workflow_rca_doc_records_all_failed_runs() -> None:
+    rca_path = REPO_ROOT / "docs" / "ci-workflow-failures-rca.md"
+    assert rca_path.is_file(), f"Missing RCA document: {rca_path}"
+    content = rca_path.read_text(encoding="utf-8")
+    for run_id in ("49769684024", "49320121396", "47790733259", "47775520108"):
+        assert run_id in content, f"RCA doc must document failed run {run_id}"
+    assert "test_ego_interact_keeps_session_and_closes_cleanly" in content

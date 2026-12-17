@@ -108,6 +108,7 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Report alert upsert failure diagnostics
+        timeout-minutes: 3
         shell: bash
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
