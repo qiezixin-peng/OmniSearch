@@ -8,7 +8,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import MCPServer
 
 from omnisearch import __version__
 from omnisearch.apps.mcp.planning_helpers import (
@@ -28,7 +28,7 @@ from omnisearch.apps.mcp.planning_helpers import (
     schedule_worker_task,
     start_research_task,
 )
-from omnisearch.apps.mcp.vnext_tools import register_vnext_tools
+from omnisearch.apps.mcp.vnext_tools import register_advanced_tool_gateway, register_vnext_tools
 from omnisearch.core.evidence import EvidenceEvaluator, EvidenceItem
 from omnisearch.domain.enums import Channel, ResearchStatus
 from omnisearch.domain.models import SearchResult
@@ -443,46 +443,7 @@ def build_mcp_server(profile: str = "full") -> MCPServer:
                     meta=tool.meta,
                 )
 
-        @profiled.tool(
-            description=(
-                "List or invoke any of the 14 advanced OmniSearch tools (e.g. crawl_site, "
-                "merge_search_results, verify_claim, list_sources, get_document, search_batch, "
-                "fetch_batch) in-process without restarting. Pass tool_name='list' for schemas."
-            )
-        )
-        async def call_advanced_tool(
-            tool_name: str,
-            arguments: dict[str, Any] | None = None,
-            ctx: Context | None = None,
-        ) -> dict[str, Any]:
-            normalized = tool_name.strip()
-            if normalized == "list":
-                requested = (arguments or {}).get("tool")
-                advanced = [
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.parameters,
-                    }
-                    for tool in sorted(
-                        mcp._tool_manager.list_tools(), key=lambda item: item.name
-                    )
-                    if tool.name not in LITE_MCP_TOOLS
-                    and (not requested or tool.name == requested)
-                ]
-                return {"count": len(advanced), "advanced_tools": advanced}
-            if normalized == "call_advanced_tool" or mcp._tool_manager.get_tool(normalized) is None:
-                raise ValueError(
-                    f"unknown OmniSearch tool: {normalized!r}; "
-                    "call with tool_name='list' to inspect available advanced tools"
-                )
-            result = await mcp._tool_manager.call_tool(
-                normalized,
-                arguments or {},
-                context=ctx,
-                convert_result=False,
-            )
-            return {"tool_name": normalized, "result": result}
+        register_advanced_tool_gateway(profiled, mcp, LITE_MCP_TOOLS)
 
         return profiled
     raise ValueError(f"unsupported MCP profile: {profile}")
