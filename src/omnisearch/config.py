@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     runtime_dir: Path = Path(".runtime")
     chrome_user_data_dir: Path = Path(".runtime/chrome-profile")
     ego_script_dir: Path = Path(".runtime/ego-scripts")
+    ego_fallback_enabled: bool = False
     browser_headless: bool = True
     browser_disable_gpu: bool = True
     browser_disable_background_downloads: bool = True

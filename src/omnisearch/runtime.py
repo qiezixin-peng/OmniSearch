@@ -232,6 +232,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         settings.chrome_user_data_dir / "acquisition",
         browser_fallback_fetchers=browser_fallback_tuple,
         firecrawl_fetcher=firecrawl,
+        ego_fallback_enabled=settings.ego_fallback_enabled,
     )
     crawler = SiteCrawler(acquisition, documents)
     site_mapper = SiteMapper(safe_http, firecrawl_fetcher=firecrawl)
@@ -243,6 +244,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         patchright_channel=settings.patchright_channel,
         disable_gpu=settings.browser_disable_gpu,
         disable_background_downloads=settings.browser_disable_background_downloads,
+        prefer_ego_auto=settings.ego_fallback_enabled,
     )
     github_token = settings.github_token.get_secret_value() if settings.github_token else None
     brave_key = (
@@ -270,6 +272,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         "chrome_fetcher": patchright,
         "browser_fallback_fetchers": browser_fallback_tuple,
         "ego_fetcher": ego,
+        "ego_fallback_enabled": settings.ego_fallback_enabled,
         "chrome_user_data_dir": str(settings.chrome_user_data_dir),
         "route_rotator": sticky_proxy.rotate,
         "route_identity": sticky_proxy.current_route,

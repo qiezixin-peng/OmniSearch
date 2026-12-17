@@ -443,5 +443,64 @@ async def test_origin_profile_sharing_link_cap_and_garbage_rejection(
             await bad_service.fetch(AcquisitionRequest(url=bad_url))
 
 
+@pytest.mark.asyncio
+async def test_404_and_410_short_circuit_without_browser_or_ego_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from omnisearch.services.acquisition import AcquisitionError
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+    for status in (404, 410):
+        chrome_guard = FakeFetcher(error=AssertionError("chrome must not run on missing page"))
+        ego_guard = FakeFetcher(error=AssertionError("ego must not run on missing page"))
+        http = FakeFetcher(
+            result=FetchedDocument(
+                url="https://example.com/missing",
+                final_url="https://example.com/missing",
+                mode=FetchMode.HTTP,
+                status_code=status,
+                content_type="text/html",
+                markdown="",
+                raw_html="<html><body>Not Found</body></html>",
+            )
+        )
+        service = DocumentAcquisitionService(http, chrome_guard, ego_guard, tmp_path)
+        with pytest.raises(AcquisitionError, match=f"HTTP status {status}"):
+            await service.fetch(AcquisitionRequest(url="https://example.com/missing"))
+        assert len(http.requests) == 1
+        assert chrome_guard.requests == []
+        assert ego_guard.requests == []
+
+
+@pytest.mark.asyncio
+async def test_ego_fallback_disabled_skips_ego_after_http_and_chrome_fail(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from omnisearch.services.acquisition import AcquisitionError
+
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+    ego_guard = FakeFetcher(error=AssertionError("ego must not run when disabled"))
+    service = DocumentAcquisitionService(
+        FakeFetcher(
+            result=FetchedDocument(
+                url="https://example.com/forbidden",
+                final_url="https://example.com/forbidden",
+                mode=FetchMode.HTTP,
+                status_code=403,
+                content_type="text/html",
+                markdown="",
+                raw_html="<html><body>Forbidden</body></html>",
+            )
+        ),
+        FakeFetcher(error=RuntimeError("chrome failed")),
+        ego_guard,
+        tmp_path,
+        ego_fallback_enabled=False,
+    )
+    with pytest.raises(AcquisitionError, match="http: AcquisitionError: HTTP status 403"):
+        await service.fetch(AcquisitionRequest(url="https://example.com/forbidden"))
+    assert ego_guard.requests == []
+
+
 async def _noop() -> None:
     return None

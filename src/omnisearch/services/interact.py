@@ -147,6 +147,7 @@ class PageInteractionService:
         max_sessions: int = 16,
         disable_gpu: bool = True,
         disable_background_downloads: bool = True,
+        prefer_ego_auto: bool = True,
         patchright_runner: Any | None = None,
     ) -> None:
         self.ego_fetcher = ego_fetcher
@@ -157,6 +158,7 @@ class PageInteractionService:
         self.max_sessions = max_sessions
         self.disable_gpu = disable_gpu
         self.disable_background_downloads = disable_background_downloads
+        self.prefer_ego_auto = prefer_ego_auto
         self._patchright_runner = patchright_runner
         self._sessions: dict[str, InteractSession] = {}
         self._lock: asyncio.Lock | None = None
@@ -192,7 +194,7 @@ class PageInteractionService:
                 raise LookupError(f"interact session not found: {request.session_id}")
 
             session_id = request.session_id or uuid4().hex[:16]
-            backend = self._choose_backend(request, existing)
+            backend = self._choose_backend(request, existing, prefer_ego_auto=self.prefer_ego_auto)
             action_dicts = [action.model_dump(mode="json") for action in request.actions]
 
             if (
@@ -372,6 +374,8 @@ class PageInteractionService:
     def _choose_backend(
         request: PageInteractRequest,
         existing: InteractSession | None,
+        *,
+        prefer_ego_auto: bool = True,
     ) -> Literal["ego", "patchright"]:
         if existing is not None:
             if request.backend != "auto" and request.backend != existing.backend:
@@ -382,7 +386,9 @@ class PageInteractionService:
             return existing.backend
         if request.backend != "auto":
             return request.backend
-        return "ego"
+        if request.handoff_to_user or prefer_ego_auto:
+            return "ego"
+        return "patchright"
 
     async def _run_patchright(
         self,

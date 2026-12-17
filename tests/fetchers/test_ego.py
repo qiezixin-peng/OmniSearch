@@ -69,3 +69,38 @@ async def test_ego_bridge_accepts_windows_stderr_console_output(tmp_path) -> Non
         FetchRequest(url="https://example.com", mode=FetchMode.EGO_BROWSER)
     )
     assert document.markdown == "from stderr"
+
+
+def test_ego_scripts_use_v2_taskspace_api_and_valid_esm_syntax(tmp_path) -> None:
+    import shutil
+
+    from omnisearch.fetchers.ego_scripts import render_fetch_script
+
+    fetcher = EgoBrowserFetcher(tmp_path)
+    fetch_script = render_fetch_script(
+        FetchRequest(url="https://example.com", mode=FetchMode.EGO_BROWSER),
+        result_marker=fetcher._result_marker,
+    )
+    existing_fetch_script = render_fetch_script(
+        FetchRequest(url="https://example.com", mode=FetchMode.EGO_BROWSER, ego_task_space_id=12),
+        result_marker=fetcher._result_marker,
+    )
+    interact_script = fetcher._render_interact_script(
+        url="https://example.com",
+        actions=[],
+        ego_task_space_id=12,
+        task_name="t",
+        timeout_ms=5_000,
+        keep_session=True,
+        close_session=False,
+    )
+    for script in (fetch_script, existing_fetch_script, interact_script):
+        assert "createTaskSpace" in script
+        assert "useTaskSpace" in script
+        assert "EGO_TASK_SPACE_NAME_IN_USE" in script
+    if node_bin := shutil.which("node"):
+        for idx, script in enumerate((fetch_script, interact_script)):
+            mjs = tmp_path / f"check_{idx}.mjs"
+            mjs.write_text(script, encoding="utf-8")
+            proc = subprocess.run([node_bin, "--check", str(mjs)], check=False, capture_output=True)
+            assert proc.returncode == 0, proc.stderr.decode()

@@ -38,6 +38,44 @@ function assertPublicPageUrl(rawUrl) {
 }"""
 
 
+def _render_task_space_setup(
+    encoded_name: str, *, space_id_expr: str | None = None
+) -> str:
+    decl = f"const SPACE_ID = {space_id_expr};\n" if space_id_expr is not None else ""
+    body = """async function _openTaskSpace(name) {
+  if (typeof createTaskSpace !== "function") {
+    return await taskSpace(name);
+  }
+  try {
+    return await createTaskSpace(name);
+  } catch (err) {
+    if (
+      `${err?.code ?? ""} ${err?.message ?? ""} ${err ?? ""}`.includes(
+        "EGO_TASK_SPACE_NAME_IN_USE"
+      )
+    ) {
+      return await createTaskSpace(
+        `${name} ${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      );
+    }
+    throw err;
+  }
+}
+const entry = SPACE_ID === null
+  ? undefined
+  : (await listTaskSpaces()).find((item) => item.id === SPACE_ID);
+const task = !entry
+  ? await _openTaskSpace(__ENCODED_NAME__)
+  : entry.ownership === "user"
+    ? await claimTaskSpace(SPACE_ID)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(SPACE_ID)
+      : (typeof useTaskSpace === "function"
+          ? await useTaskSpace(SPACE_ID)
+          : await taskSpace(SPACE_ID));"""
+    return decl + body.replace("__ENCODED_NAME__", encoded_name)
+
+
 def render_fetch_script(request: FetchRequest, *, result_marker: str) -> str:
     """Render an Ego Node.js fetch script for one public URL."""
     space_id = json.dumps(request.ego_task_space_id)
@@ -47,17 +85,8 @@ def render_fetch_script(request: FetchRequest, *, result_marker: str) -> str:
     wait_after_load = request.wait_after_load_ms
     wait_selector = json.dumps(request.wait_selector)
     marker = json.dumps(result_marker)
-    return f"""const SPACE_ID = {space_id};
-const entry = SPACE_ID === null
-  ? undefined
-  : (await listTaskSpaces()).find((item) => item.id === SPACE_ID);
-const task = !entry
-  ? await taskSpace({task_name})
-  : entry.ownership === "user"
-    ? await claimTaskSpace(SPACE_ID)
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(SPACE_ID)
-      : await taskSpace(SPACE_ID);
+    task_space_setup = _render_task_space_setup(task_name, space_id_expr=space_id)
+    return f"""{task_space_setup}
 const pages = await task.pages();
 const page = pages[0] ?? await task.adopt((await task.tabs())[0].page);
 try {{
@@ -145,19 +174,10 @@ def render_interact_script(
         close_in_finally = ""
         closed_expr = "false"
         auto_finish_block = ""
+    task_space_setup = _render_task_space_setup(encoded_name, space_id_expr=space_id)
     return f"""{_JS_PUBLIC_URL_HELPERS}
-const SPACE_ID = {space_id};
 const CHALLENGE_MARKERS = {encoded_markers};
-const entry = SPACE_ID === null
-  ? undefined
-  : (await listTaskSpaces()).find((item) => item.id === SPACE_ID);
-const task = !entry
-  ? await taskSpace({encoded_name})
-  : entry.ownership === "user"
-    ? await claimTaskSpace(SPACE_ID)
-    : entry.ownership === "agentDelegatedToUser"
-      ? await takeOverTaskSpace(SPACE_ID)
-      : await taskSpace(SPACE_ID);
+{task_space_setup}
 const pages = await task.pages();
 const page = pages[0] ?? await task.adopt((await task.tabs())[0].page);
 const ACTIONS = {encoded_actions};

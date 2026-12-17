@@ -2,6 +2,15 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.4.2 — 2026-12-17
+
+### Fixed & Improved
+
+- **禁用后台静默拉起 Ego 浏览器、HTTP 404/410 抓取短路与 Ego Lite v2.3.1 API 兼容**：
+  1. 新增 `Settings.ego_fallback_enabled`（`OMNISEARCH_EGO_FALLBACK_ENABLED`，默认 `false`），在 `build_runtime()` 中统一关闭 `DocumentAcquisitionService`、全部浏览器搜索适配器（`BrowserSearchAdapter` 及 `GoogleBrowserAdapter`、`DuckDuckGoBrowserAdapter`、`RedditBrowserAdapter`、`XBrowserAdapter` 等子类）的后台 `ego_browser` 回退，并将 `PageInteractionService` 在 `backend="auto"` 且 `handoff_to_user=False` 时的默认后端切换为无头 `patchright`；仅在显式请求 `backend="ego"`、`handoff_to_user=True` 或手动开启开关时才调用 Ego。
+  2. 在 `DocumentAcquisitionService._fetch` 新增 `_TerminalHttpStatusError`，遇到 `404` / `410` 等明确不存在响应直接短路失败，避免触发无头浏览器与桌面浏览器级联重试（`403`/`429`/`5xx` 仍保留浏览器回退）。
+  3. 更新 `fetchers/ego_scripts.py` 以兼容 Ego Lite `0.6.5.30` / `ego-skills v2.3.1`，改用 `createTaskSpace` / `useTaskSpace` 替代已移除的 `taskSpace`（同时保留旧版运行时回退与 `EGO_TASK_SPACE_NAME_IN_USE` 重名自动重试）。
+
 ## 0.4.1 — 2026-12-17
 
 ### Fixed & Improved

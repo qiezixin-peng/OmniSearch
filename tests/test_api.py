@@ -256,3 +256,38 @@ def test_api_search_uses_smart_default_sources_when_omitted(tmp_path, monkeypatc
         assert explicit.status_code == 200
         assert recorded == [["google", "duckduckgo"], ["arxiv"]]
     get_settings.cache_clear()
+
+
+def test_settings_and_runtime_disable_background_ego_fallback_by_default(
+    tmp_path, monkeypatch
+) -> None:
+    from omnisearch.config import Settings, get_settings
+    from omnisearch.runtime import build_runtime
+
+    monkeypatch.delenv("OMNISEARCH_EGO_FALLBACK_ENABLED", raising=False)
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite:///{(tmp_path / 'runtime_defaults.db').as_posix()}",
+        runtime_dir=tmp_path / "runtime",
+        chrome_user_data_dir=tmp_path / "chrome",
+        ego_script_dir=tmp_path / "ego-scripts",
+        object_store_path=tmp_path / "objects",
+        sticky_proxy_enabled=False,
+        camoufox_enabled=False,
+    )
+    assert settings.ego_fallback_enabled is False
+    engine = build_runtime(settings)
+    try:
+        assert engine.acquisition.ego_fallback_enabled is False
+        assert engine.interactor.prefer_ego_auto is False
+        checked = 0
+        for adapter in engine.search._adapters.values():
+            target = getattr(adapter, "fallback", adapter)
+            target = getattr(target, "fallback", target)
+            if hasattr(target, "ego_fallback_enabled"):
+                assert target.ego_fallback_enabled is False
+                checked += 1
+        assert checked == 8
+    finally:
+        engine.close()
+        get_settings.cache_clear()

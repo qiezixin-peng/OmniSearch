@@ -51,6 +51,13 @@ class AcquisitionError(RuntimeError):
     pass
 
 
+class _TerminalHttpStatusError(AcquisitionError):
+    """Definitive missing-resource HTTP error (404/410) where retries cannot help."""
+
+
+_TERMINAL_HTTP_STATUS_CODES = frozenset({404, 410})
+
+
 def _is_garbage_interstitial(title: str | None, text: str, raw_html: str, final_url: str) -> bool:
     haystack = f"{title or ''}\n{text}\n{raw_html[:30000]}".lower()
     url_lower = final_url.lower()
@@ -86,15 +93,18 @@ class DocumentAcquisitionService:
         self,
         http_fetcher: ContentFetcher,
         chrome_fetcher: ContentFetcher,
-        ego_fetcher: ContentFetcher,
+        ego_fetcher: ContentFetcher | None,
         chrome_profile_root: Path,
         browser_fallback_fetchers: tuple[ContentFetcher, ...] = (),
         firecrawl_fetcher: ContentFetcher | None = None,
+        *,
+        ego_fallback_enabled: bool = True,
     ) -> None:
         self.http_fetcher = http_fetcher
         self.chrome_fetcher = chrome_fetcher
         self.browser_fetchers = (chrome_fetcher, *browser_fallback_fetchers)
         self.ego_fetcher = ego_fetcher
+        self.ego_fallback_enabled = ego_fallback_enabled and ego_fetcher is not None
         self.chrome_profile_root = chrome_profile_root
         self.firecrawl_fetcher = firecrawl_fetcher
         self._robots_cache: dict[str, RobotFileParser | None] = {}
@@ -149,6 +159,8 @@ class DocumentAcquisitionService:
                     )
                 )
                 await validate_public_url(str(fetched.final_url))
+                if fetched.status_code in _TERMINAL_HTTP_STATUS_CODES:
+                    raise _TerminalHttpStatusError(f"HTTP status {fetched.status_code}")
                 if fetched.status_code >= 400:
                     raise AcquisitionError(f"HTTP status {fetched.status_code}")
                 if fetched.raw_bytes is not None:
@@ -213,7 +225,7 @@ class DocumentAcquisitionService:
                         "attempts": attempts,
                     },
                 )
-            except (UnsafeUrlError, FetchPolicyError):
+            except (UnsafeUrlError, FetchPolicyError, _TerminalHttpStatusError):
                 raise
             except Exception as error:
                 attempts.append(f"{mode.value}: {type(error).__name__}: {error}")
@@ -309,7 +321,8 @@ class DocumentAcquisitionService:
         if command.use_browser_fallback:
             for fetcher in self.browser_fetchers:
                 yield FetchMode.CHROME_MANAGED, fetcher
-            yield FetchMode.EGO_BROWSER, self.ego_fetcher
+            if self.ego_fallback_enabled and self.ego_fetcher is not None:
+                yield FetchMode.EGO_BROWSER, self.ego_fetcher
         if (
             command.use_firecrawl_fallback
             and self.firecrawl_fetcher is not None

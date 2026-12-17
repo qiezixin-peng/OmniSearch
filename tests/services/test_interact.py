@@ -441,3 +441,54 @@ async def test_resumed_session_precheck_store_failure_and_profile_cleanup(
     finally:
         await service.aclose()
         database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_prefer_ego_auto_false_uses_patchright_unless_handoff_or_explicit_ego(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnisearch.services.interact.validate_public_url", _allow)
+    database, docs = _setup_interact_db(tmp_path)
+
+    async def forbidden_ego(_args):
+        raise AssertionError("ego must not run for backend=auto when prefer_ego_auto=False")
+
+    async def fake_patchright(**kwargs):
+        return {
+            "finalUrl": kwargs["url"],
+            "title": "Headless",
+            "contentType": "text/html",
+            "html": "<html><body><p>Headless body content</p></body></html>",
+            "text": "Headless body content",
+            "actionOutputs": [],
+        }
+
+    service = PageInteractionService(
+        _make_ego(tmp_path, runner=forbidden_ego),
+        docs,
+        tmp_path / "profiles",
+        prefer_ego_auto=False,
+        patchright_runner=fake_patchright,
+    )
+    try:
+        auto_res = await service.interact(_req("https://example.com/auto", keep_session=False))
+        assert auto_res.backend == "patchright"
+        with pytest.raises(AssertionError, match="ego must not run"):
+            await service.interact(
+                PageInteractRequest(
+                    url="https://example.com/handoff",
+                    handoff_to_user=True,
+                    keep_session=False,
+                )
+            )
+        with pytest.raises(AssertionError, match="ego must not run"):
+            await service.interact(
+                PageInteractRequest(
+                    url="https://example.com/explicit-ego",
+                    backend="ego",
+                    keep_session=False,
+                )
+            )
+    finally:
+        await service.aclose()
+        database.engine.dispose()

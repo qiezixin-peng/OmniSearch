@@ -42,9 +42,10 @@ class BrowserSearchAdapter(ProviderAdapter):
         self,
         *,
         chrome_fetcher: ContentFetcher,
-        ego_fetcher: ContentFetcher,
+        ego_fetcher: ContentFetcher | None,
         chrome_user_data_dir: str,
         browser_fallback_fetchers: tuple[ContentFetcher, ...] = (),
+        ego_fallback_enabled: bool = True,
         route_rotator: Callable[[str], str | None] | None = None,
         route_identity: Callable[[], str | None] | None = None,
         route_lease: Callable[[], AbstractContextManager[None]] | None = None,
@@ -53,6 +54,7 @@ class BrowserSearchAdapter(ProviderAdapter):
         self.chrome_fetcher = chrome_fetcher
         self.browser_fetchers = (chrome_fetcher, *browser_fallback_fetchers)
         self.ego_fetcher = ego_fetcher
+        self.ego_fallback_enabled = ego_fallback_enabled and ego_fetcher is not None
         self.chrome_user_data_dir = str(Path(chrome_user_data_dir) / self.source_id)
         self.route_rotator = route_rotator
         self.route_identity = route_identity
@@ -276,11 +278,17 @@ class BrowserSearchAdapter(ProviderAdapter):
                     attempts.append((url, fetcher, mode))
         return attempts[: self.max_attempts] if self.max_attempts is not None else attempts
 
+    def _ego_entries(self) -> list[tuple[ContentFetcher, FetchMode]]:
+        if self.ego_fallback_enabled and self.ego_fetcher is not None:
+            return [(self.ego_fetcher, FetchMode.EGO_BROWSER)]
+        return []
+
+    def _ego_attempt(self, url: str) -> list[tuple[str, ContentFetcher, FetchMode]]:
+        return [(url, fetcher, mode) for fetcher, mode in self._ego_entries()]
+
     def _fetcher_sequence(self) -> list[tuple[ContentFetcher, FetchMode]]:
-        candidates = [
-            *((fetcher, FetchMode.CHROME_MANAGED) for fetcher in self.browser_fetchers),
-            (self.ego_fetcher, FetchMode.EGO_BROWSER),
-        ]
+        ego = self._ego_entries()
+        candidates = [*((f, FetchMode.CHROME_MANAGED) for f in self.browser_fetchers), *ego]
         if self.preferred_backends:
             priorities = {backend: index for index, backend in enumerate(self.preferred_backends)}
             return sorted(
@@ -289,16 +297,16 @@ class BrowserSearchAdapter(ProviderAdapter):
             )
         if self.prefer_ego_before_camoufox:
             fast = [
-                (fetcher, FetchMode.CHROME_MANAGED)
-                for fetcher in self.browser_fetchers
-                if getattr(fetcher, "backend_name", "") != "camoufox"
+                (f, FetchMode.CHROME_MANAGED)
+                for f in self.browser_fetchers
+                if getattr(f, "backend_name", "") != "camoufox"
             ]
             camoufox = [
-                (fetcher, FetchMode.CHROME_MANAGED)
-                for fetcher in self.browser_fetchers
-                if getattr(fetcher, "backend_name", "") == "camoufox"
+                (f, FetchMode.CHROME_MANAGED)
+                for f in self.browser_fetchers
+                if getattr(f, "backend_name", "") == "camoufox"
             ]
-            return [*fast, (self.ego_fetcher, FetchMode.EGO_BROWSER), *camoufox]
+            return [*fast, *ego, *camoufox]
         return candidates
 
     def _timeout_for_attempt(self, fetcher: ContentFetcher, mode: FetchMode) -> int:
@@ -417,22 +425,9 @@ class BrowserSearchAdapter(ProviderAdapter):
         if isinstance(error, TimeoutError):
             return True
         detail = (str(error) or "").casefold()
-        return any(
-            marker in detail
-            for marker in (
-                "curl: (35)",
-                "curl: (28)",
-                "curl: (56)",
-                "curl: (7)",
-                "tls connect error",
-                "openssl",
-                "connection_closed",
-                "connection_reset",
-                "err_connection_",
-                "err_tunnel_",
-                "err_proxy_",
-                "err_timed_out",
-                "err_ssl_",
-                "timed out",
-            )
+        markers = (
+            "curl: (35)", "curl: (28)", "curl: (56)", "curl: (7)", "tls connect error",
+            "openssl", "connection_closed", "connection_reset", "err_connection_",
+            "err_tunnel_", "err_proxy_", "err_timed_out", "err_ssl_", "timed out",
         )
+        return any(marker in detail for marker in markers)

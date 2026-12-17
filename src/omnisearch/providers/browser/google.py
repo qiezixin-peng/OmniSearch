@@ -71,12 +71,12 @@ class GoogleBrowserAdapter(BrowserSearchAdapter):
         relaxed = self._relaxed_search_url(request)
         if relaxed != primary:
             return [
-                (primary, self.ego_fetcher, FetchMode.EGO_BROWSER),
+                *self._ego_attempt(primary),
                 (primary, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
                 (relaxed, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
             ]
         return [
-            (primary, self.ego_fetcher, FetchMode.EGO_BROWSER),
+            *self._ego_attempt(primary),
             (primary, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
             (text_only, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
         ]

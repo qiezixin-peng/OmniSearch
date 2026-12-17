@@ -78,7 +78,7 @@ class DuckDuckGoBrowserAdapter(BrowserSearchAdapter):
         else:
             attempts.extend(
                 [
-                    (dynamic_url, self.ego_fetcher, FetchMode.EGO_BROWSER),
+                    *self._ego_attempt(dynamic_url),
                     (dynamic_url, self.chrome_fetcher, FetchMode.CHROME_MANAGED),
                 ]
             )

@@ -39,9 +39,7 @@ class RedditBrowserAdapter(BrowserSearchAdapter):
 
     def _attempts(self, request: SearchRequest) -> list[tuple[str, ContentFetcher, FetchMode]]:
         direct_url = self._search_urls(request)[2]
-        attempts: list[tuple[str, ContentFetcher, FetchMode]] = [
-            (direct_url, self.ego_fetcher, FetchMode.EGO_BROWSER)
-        ]
+        attempts: list[tuple[str, ContentFetcher, FetchMode]] = [*self._ego_attempt(direct_url)]
         scrapling = next(
             (
                 fetcher
@@ -170,9 +168,11 @@ class XBrowserAdapter(BrowserSearchAdapter):
                 for url in (indexed_url, google_url)
                 for fetcher in self.browser_fetchers
             ),
-            (direct_url, self.ego_fetcher, FetchMode.EGO_BROWSER),
-            (indexed_url, self.ego_fetcher, FetchMode.EGO_BROWSER),
-            (google_url, self.ego_fetcher, FetchMode.EGO_BROWSER),
+            *(
+                item
+                for url in (direct_url, indexed_url, google_url)
+                for item in self._ego_attempt(url)
+            ),
         ]
 
     def _parse(self, source: str) -> list[dict[str, str]]:

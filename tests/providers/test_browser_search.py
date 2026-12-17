@@ -1175,3 +1175,65 @@ async def test_google_browser_matches_search_host_to_active_proxy_region() -> No
     assert seen_urls[0].startswith("https://www.google.co.jp/search?")
     assert seen_urls[1].startswith("https://www.google.com/search?")
     assert seen_urls[0] != seen_urls[1]
+
+
+def test_ego_fallback_disabled_omits_ego_from_all_browser_adapters() -> None:
+    chrome = FakeFetcher("")
+    ego = FakeFetcher("")
+    adapters = [
+        GoogleBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        DuckDuckGoBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        BraveBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        GoogleScholarBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        GooglePatentsBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        RedditBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        YouTubeBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+        XBrowserAdapter(
+            chrome_fetcher=chrome,
+            ego_fetcher=ego,
+            chrome_user_data_dir="C:/dedicated",
+            ego_fallback_enabled=False,
+        ),
+    ]
+    req = search_request()
+    for adapter in adapters:
+        assert "ego_browser" not in adapter.capabilities.backend
+        assert all(
+            fetcher is not ego and mode.value != "ego_browser"
+            for _, fetcher, mode in adapter._attempts(req)
+        )
