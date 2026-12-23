@@ -150,9 +150,52 @@ def _validate_tool_arguments(
     return None
 
 
-def _validate_downstream_response(raw_result: Any) -> tuple[Any, dict[str, Any] | None]:
-    """Normalize and validate downstream tool output as strict JSON-compatible data."""
-    candidate = raw_result
+def _format_gateway_error_detail(error_value: Any) -> str:
+    """Summarize flat or nested gateway error payloads into a concise detail string."""
+    if isinstance(error_value, dict):
+        if not error_value:
+            return "downstream response returned an empty error object"
+        nested = error_value.get("error")
+        if isinstance(nested, dict):
+            return _format_gateway_error_detail(nested)
+        parts: list[str] = []
+        code = error_value.get("code")
+        if code is not None:
+            parts.append(f"code={code}")
+        for key in ("message", "details", "detail", "reason", "error"):
+            val = error_value.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+                break
+        data = error_value.get("data")
+        if isinstance(data, dict) and data:
+            parts.append(f"data={json.dumps(data, ensure_ascii=False, sort_keys=True)}")
+        if parts:
+            return "downstream response returned error payload: " + "; ".join(parts)
+        return (
+            "downstream response returned error payload: "
+            + json.dumps(error_value, ensure_ascii=False, sort_keys=True)
+        )
+    text = str(error_value).strip()
+    return f"downstream response returned error payload: {text or repr(error_value)}"
+
+
+def _safe_parse_gateway_response(
+    raw_response: Any,
+    *,
+    require_envelope: bool = False,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Parse and validate gateway/downstream responses into strict JSON-safe data."""
+    candidate = raw_response
+    if isinstance(candidate, (bytes, bytearray)):
+        raw_bytes = bytes(candidate)
+        if not raw_bytes.strip():
+            return None, _malformed_error("downstream response is an empty string")
+        try:
+            candidate = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return None, _malformed_error(f"invalid UTF-8 in downstream response: {exc}")
+
     if isinstance(candidate, str):
         if not candidate.strip():
             return None, _malformed_error("downstream response is an empty string")
@@ -168,6 +211,10 @@ def _validate_downstream_response(raw_result: Any) -> tuple[Any, dict[str, Any] 
         if any(not isinstance(key, str) for key in candidate):
             return None, _malformed_error("downstream response object must have string keys")
     elif isinstance(candidate, list):
+        if require_envelope:
+            return None, _malformed_error(
+                "invalid downstream response type: expected dict envelope, got list"
+            )
         for index, item in enumerate(candidate):
             if not isinstance(item, dict) or any(not isinstance(key, str) for key in item):
                 return None, _malformed_error(
@@ -184,7 +231,102 @@ def _validate_downstream_response(raw_result: Any) -> tuple[Any, dict[str, Any] 
     except (TypeError, ValueError) as exc:
         return None, _malformed_error(f"downstream response is not valid strict JSON: {exc}")
 
+    if isinstance(candidate, dict):
+        if candidate.get("error") is not None:
+            return None, _malformed_error(_format_gateway_error_detail(candidate["error"]))
+        if "result" in candidate:
+            if not isinstance(candidate["result"], dict):
+                return None, _malformed_error(
+                    "downstream response 'result' field must be an object, "
+                    f"got {type(candidate['result']).__name__}"
+                )
+            if require_envelope:
+                return candidate["result"], None
+        elif require_envelope or "jsonrpc" in candidate:
+            return None, _malformed_error(
+                "downstream response missing required 'result' or 'error' field"
+            )
+
     return candidate, None
+
+
+def _validate_downstream_response(raw_result: Any) -> tuple[Any, dict[str, Any] | None]:
+    """Backward-compatible wrapper around `_safe_parse_gateway_response`."""
+    return _safe_parse_gateway_response(raw_result)
+
+
+def _build_advanced_tool_list_payload(
+    raw_tools: Any,
+    lite_tools: frozenset[str],
+    requested: str | None,
+) -> dict[str, Any]:
+    """Validate and format the `call_advanced_tool(tool_name='list')` response payload."""
+    if not isinstance(raw_tools, list):
+        parsed, err = _safe_parse_gateway_response(raw_tools, require_envelope=True)
+        if err is not None:
+            return err
+        if isinstance(parsed, dict) and isinstance(parsed.get("advanced_tools"), list):
+            return parsed
+        return _malformed_error("downstream tool listing missing 'advanced_tools' list")
+
+    tools_by_name: list[tuple[str, dict[str, Any]]] = []
+    for index, tool in enumerate(raw_tools):
+        if isinstance(tool, dict):
+            name = tool.get("name")
+            description = tool.get("description")
+            input_schema = tool.get("input_schema", tool.get("parameters"))
+        else:
+            name = getattr(tool, "name", None)
+            description = getattr(tool, "description", None)
+            input_schema = getattr(tool, "parameters", None)
+        if not isinstance(name, str) or not name.strip():
+            return _malformed_error(
+                f"downstream tool listing item at index {index} is missing a valid tool name"
+            )
+        if name in lite_tools or (requested and name != requested):
+            continue
+        tools_by_name.append(
+            (
+                name,
+                {
+                    "name": name,
+                    "description": description,
+                    "input_schema": input_schema,
+                },
+            )
+        )
+
+    tools_by_name.sort(key=lambda item: item[0])
+    payload = {
+        "count": len(tools_by_name),
+        "advanced_tools": [entry for _, entry in tools_by_name],
+    }
+    validated, err = _safe_parse_gateway_response(payload)
+    if err is not None:
+        return err
+    return validated
+
+
+def _finalize_vnext_response(tool_name: str, raw_response: Any) -> dict[str, Any]:
+    """Normalize vNext tool outputs through `_safe_parse_gateway_response`."""
+    if hasattr(raw_response, "model_dump"):
+        try:
+            dumped = raw_response.model_dump(mode="json")
+        except _DATA_EXCEPTION_TYPES as exc:
+            return _malformed_error(
+                f"downstream tool {tool_name!r} produced malformed data: {exc}"
+            )
+        validated, err = _safe_parse_gateway_response(dumped, require_envelope=False)
+    else:
+        validated, err = _safe_parse_gateway_response(raw_response, require_envelope=True)
+    if err is not None:
+        return err
+    if not isinstance(validated, dict):
+        return _malformed_error(
+            f"invalid downstream response type for {tool_name!r}: "
+            f"expected dict, got {type(validated).__name__}"
+        )
+    return validated
 
 
 def register_advanced_tool_gateway(
@@ -228,18 +370,13 @@ def register_advanced_tool_gateway(
                     f"invalid type for arguments.tool: expected str or None, "
                     f"got {type(requested).__name__}"
                 )
-            advanced = [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.parameters,
-                }
-                for tool in sorted(
-                    source_mcp._tool_manager.list_tools(), key=lambda item: item.name
+            try:
+                raw_tools = source_mcp._tool_manager.list_tools()
+            except _DATA_EXCEPTION_TYPES as exc:
+                return _malformed_error(
+                    f"downstream tool listing produced malformed data: {exc}"
                 )
-                if tool.name not in lite_tools and (not requested or tool.name == requested)
-            ]
-            return {"count": len(advanced), "advanced_tools": advanced}
+            return _build_advanced_tool_list_payload(raw_tools, lite_tools, requested)
 
         target_tool = (
             None
@@ -283,7 +420,7 @@ def register_advanced_tool_gateway(
                 f"downstream tool {normalized!r} produced malformed data: {exc}"
             )
 
-        validated_result, response_error = _validate_downstream_response(raw_result)
+        validated_result, response_error = _safe_parse_gateway_response(raw_result)
         if response_error is not None:
             return response_error
         return {"tool_name": normalized, "result": validated_result}
@@ -311,18 +448,21 @@ def register_vnext_tools(mcp: MCPServer, get_runtime: Callable[[], OmniRuntime])
     ) -> dict[str, Any]:
         from omnisearch.services.site_map import SiteMapRequest
 
-        report = await get_runtime().site_mapper.map(
-            SiteMapRequest(
-                seed_url=seed_url,
-                search=search,
-                max_urls=max_urls,
-                include_subdomains=include_subdomains,
-                use_sitemap=use_sitemap,
-                use_page_links=use_page_links,
-                respect_robots_txt=respect_robots_txt,
+        try:
+            report = await get_runtime().site_mapper.map(
+                SiteMapRequest(
+                    seed_url=seed_url,
+                    search=search,
+                    max_urls=max_urls,
+                    include_subdomains=include_subdomains,
+                    use_sitemap=use_sitemap,
+                    use_page_links=use_page_links,
+                    respect_robots_txt=respect_robots_txt,
+                )
             )
-        )
-        return report.model_dump(mode="json")
+        except json.JSONDecodeError as exc:
+            return _malformed_error(f"downstream tool 'map_site' produced invalid JSON: {exc}")
+        return _finalize_vnext_response("map_site", report)
 
     @mcp.tool(
         description=(
@@ -343,18 +483,23 @@ def register_vnext_tools(mcp: MCPServer, get_runtime: Callable[[], OmniRuntime])
 
         parsed_doc_ids = [UUID(item) for item in (document_ids or [])]
         parsed_research_id = UUID(research_id) if research_id else None
-        result = await get_runtime().structured_extractor.extract(
-            StructuredExtractRequest(
-                schema_definition=schema_definition,
-                prompt=prompt,
-                urls=urls or [],
-                document_ids=parsed_doc_ids,
-                research_id=parsed_research_id,
-                use_model=use_model,
-                strict_validation=strict_validation,
+        try:
+            result = await get_runtime().structured_extractor.extract(
+                StructuredExtractRequest(
+                    schema_definition=schema_definition,
+                    prompt=prompt,
+                    urls=urls or [],
+                    document_ids=parsed_doc_ids,
+                    research_id=parsed_research_id,
+                    use_model=use_model,
+                    strict_validation=strict_validation,
+                )
             )
-        )
-        return result.model_dump(mode="json")
+        except json.JSONDecodeError as exc:
+            return _malformed_error(
+                f"downstream tool 'extract_structured' produced invalid JSON: {exc}"
+            )
+        return _finalize_vnext_response("extract_structured", result)
 
     @mcp.tool(
         description=(
@@ -376,22 +521,44 @@ def register_vnext_tools(mcp: MCPServer, get_runtime: Callable[[], OmniRuntime])
         from omnisearch.services.interact import PageAction, PageInteractRequest
 
         parsed_actions = [PageAction.model_validate(item) for item in (actions or [])]
-        result = await get_runtime().interactor.interact(
-            PageInteractRequest(
-                url=url,
-                session_id=session_id,
-                backend=backend,
-                actions=parsed_actions,
-                keep_session=keep_session,
-                close_session=close_session,
-                handoff_to_user=handoff_to_user,
-                store_document=store_document,
-                timeout_ms=timeout_ms,
+        try:
+            result = await get_runtime().interactor.interact(
+                PageInteractRequest(
+                    url=url,
+                    session_id=session_id,
+                    backend=backend,
+                    actions=parsed_actions,
+                    keep_session=keep_session,
+                    close_session=close_session,
+                    handoff_to_user=handoff_to_user,
+                    store_document=store_document,
+                    timeout_ms=timeout_ms,
+                )
             )
-        )
-        return result.model_dump(mode="json")
+        except json.JSONDecodeError as exc:
+            return _malformed_error(
+                f"downstream tool 'interact_page' produced invalid JSON: {exc}"
+            )
+        return _finalize_vnext_response("interact_page", result)
 
     @mcp.tool(description="Close and release an active page interaction session.")
     async def close_interact_session(session_id: str) -> dict[str, Any]:
-        closed = await get_runtime().interactor.close(session_id)
-        return {"session_id": session_id, "closed": closed}
+        try:
+            closed = await get_runtime().interactor.close(session_id)
+        except json.JSONDecodeError as exc:
+            return _malformed_error(
+                f"downstream tool 'close_interact_session' produced invalid JSON: {exc}"
+            )
+        if isinstance(closed, bool):
+            validated, err = _safe_parse_gateway_response(
+                {"session_id": session_id, "closed": closed}
+            )
+            return err or validated
+        validated, err = _safe_parse_gateway_response(closed, require_envelope=True)
+        if err is not None:
+            return err
+        if isinstance(validated, dict) and isinstance(validated.get("closed"), bool):
+            return {"session_id": session_id, "closed": validated["closed"]}
+        return _malformed_error(
+            "downstream tool 'close_interact_session' response missing boolean 'closed' field"
+        )
