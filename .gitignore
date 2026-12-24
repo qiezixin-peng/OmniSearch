@@ -21,3 +21,9 @@ build/
 artifacts/
 .runtime/
 .aeg/
+rust/target/
+rust/*/target/
+go/bin/
+.rust-anything/
+bin/
+
