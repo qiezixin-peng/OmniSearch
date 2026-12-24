@@ -61,6 +61,7 @@ omnisearch-mcp = "omnisearch.apps.mcp.server:run"
 omnisearch-worker = "omnisearch.apps.worker:run"
 omnisearch-migrate = "omnisearch.storage.migrate:run"
 omnisearch = "omnisearch.apps.cli:run"
+omnisearch-sidecar = "omnisearch.apps.sidecar:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/omnisearch"]
