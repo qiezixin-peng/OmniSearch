@@ -196,7 +196,6 @@ suites:
         - tests/test_mcp.py
         - tests/test_startup.py
         - tests/test_init_clients.py
-        - tests/test_sidecar.py
       cwd: .
       timeout: 5m
       environment_allowlist:
@@ -336,6 +335,7 @@ suites:
         - -m
         - pytest
         - -q
+        - tests/test_sidecar.py
         - tests/test_rust_go_parity.py
       cwd: .
       timeout: 5m
