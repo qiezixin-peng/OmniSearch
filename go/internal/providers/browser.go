@@ -31,13 +31,13 @@ func httpNewRequest(ctx context.Context, method, rawURL string, headers map[stri
 }
 
 type BrowserDeps struct {
-	Rust         *rustcore.Client
-	Sidecar      *fetchers.StealthSidecarClient
-	Ego          *fetchers.EgoBrowserFetcher
-	SafeHTTP     *fetchers.SafeHTTPFetcher
-	Proxy        *network.StickyProxyManager
-	ProfileRoot  string
-	EgoFallback  bool
+	Rust          *rustcore.Client
+	Sidecar       *fetchers.StealthSidecarClient
+	Ego           *fetchers.EgoBrowserFetcher
+	SafeHTTP      *fetchers.SafeHTTPFetcher
+	Proxy         *network.StickyProxyManager
+	ProfileRoot   string
+	EgoFallback   bool
 	IndexFallback ProviderAdapter
 }
 
@@ -89,7 +89,8 @@ func (a *BrowserAdapter) searchURLs(req domain.SearchRequest) []string {
 	}
 	switch a.sourceID {
 	case "google":
-		return []string{fmt.Sprintf("https://www.google.com/search?q=%s&hl=%s&num=10", enc, lang)}
+		suffix := fmt.Sprintf("/search?q=%s&hl=%s&num=10", enc, url.QueryEscape(lang))
+		return []string{"https://www.google.co.jp" + suffix, "https://www.google.com" + suffix}
 	case "duckduckgo":
 		return []string{
 			fmt.Sprintf("https://lite.duckduckgo.com/lite/?q=%s", enc),
@@ -125,7 +126,11 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 	urls := a.searchURLs(req)
 	proxyURL := ""
 	if a.deps.Proxy != nil {
-		proxyURL = a.deps.Proxy.ProxyURL()
+		var err error
+		proxyURL, err = a.deps.Proxy.EnsureStarted(ctx)
+		if err != nil {
+			return nil, NewProviderError("PROXY_UNAVAILABLE", err.Error(), true)
+		}
 	}
 	var lastErr error
 	var failedAttempts []string
@@ -142,6 +147,22 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 			ProxyURL:          proxyURL,
 			DisableResources:  true,
 			Headless:          true,
+		}
+		if a.sourceID == "google" {
+			// Wait for search content, not the full page and unrelated resources.
+			freq.WaitSelector = "a h3, #search, #rso"
+			freq.WaitAfterLoadMS = 300
+			freq.TimeoutMS = 14000
+			freq.CDPNewContext = true
+			freq.AllowWebGL = true
+			freq.BlockAds = true
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline).Milliseconds() - 250
+			if remaining < 1000 {
+				return nil, context.DeadlineExceeded
+			}
+			freq.TimeoutMS = min(freq.TimeoutMS, int(remaining))
 		}
 		switch engine {
 		case "safe_http":
@@ -177,14 +198,12 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		if len(parsed) == 0 {
 			return nil, fmt.Errorf("no results parsed from %s (%s)", engine, target)
 		}
+		if a.sourceID == "google" {
+			resolveGoogleLinks(ctx, parsed, req.MaxResults, doc.FinalURL, proxyURL, a.deps.Rust)
+		}
 		out := make([]domain.SearchResult, 0, len(parsed))
 		for _, rec := range parsed {
 			targetURL := rec.URL
-			if a.sourceID == "google" && strings.HasPrefix(targetURL, "/goto?") {
-				if redir, rerr := a.deps.Rust.ExtractGoogleRedirect(ctx, body, doc.FinalURL, true); rerr == nil && redir.URL != nil && *redir.URL != "" {
-					targetURL = *redir.URL
-				}
-			}
 			if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
 				continue
 			}
@@ -224,26 +243,38 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		}
 		plan = append(plan, attempt{"safe_http", urls[0], fetchers.ModeHTTP})
 	}
-	if a.deps.Sidecar.Configured() {
-		plan = append(plan, attempt{"scrapling_chrome", urls[len(urls)-1], fetchers.ModeChromeManaged})
-		plan = append(plan, attempt{"patchright_chrome", urls[len(urls)-1], fetchers.ModeChromeManaged})
-	}
-	if a.deps.EgoFallback && a.deps.Ego.Available() {
-		plan = append(plan, attempt{"ego_browser", urls[len(urls)-1], fetchers.ModeEgoBrowser})
-	}
-	if a.deps.Sidecar.Configured() {
-		plan = append(plan, attempt{"camoufox", urls[len(urls)-1], fetchers.ModeChromeManaged})
+	if a.sourceID == "google" && a.deps.Sidecar.Configured() {
+		// Match the two regional attempts used by the Python provider.
+		for _, target := range urls {
+			plan = append(plan, attempt{"scrapling_chrome", target, fetchers.ModeChromeManaged})
+		}
+	} else {
+		if a.deps.Sidecar.Configured() {
+			plan = append(plan, attempt{"scrapling_chrome", urls[len(urls)-1], fetchers.ModeChromeManaged})
+			plan = append(plan, attempt{"patchright_chrome", urls[len(urls)-1], fetchers.ModeChromeManaged})
+		}
+		if a.deps.EgoFallback && a.deps.Ego.Available() {
+			plan = append(plan, attempt{"ego_browser", urls[len(urls)-1], fetchers.ModeEgoBrowser})
+		}
+		if a.deps.Sidecar.Configured() {
+			plan = append(plan, attempt{"camoufox", urls[len(urls)-1], fetchers.ModeChromeManaged})
+		}
 	}
 
-	for _, at := range plan {
+	for idx, at := range plan {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		res, err := tryFetch(at.engine, at.target, at.mode)
 		if err == nil {
 			return res, nil
 		}
 		lastErr = err
 		failedAttempts = append(failedAttempts, fmt.Sprintf("%s: %s", at.engine, err.Error()))
-		if a.deps.Proxy != nil && (at.engine == "scrapling_chrome" || at.engine == "patchright_chrome") {
-			proxyURL = a.deps.Proxy.ProxyURL()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if idx+1 < len(plan) && proxyURL != "" && a.deps.Proxy != nil && (at.engine == "scrapling_chrome" || at.engine == "patchright_chrome") {
 			_ = a.deps.Proxy.Rotate(ctx, a.deps.Proxy.CurrentRoute())
 		}
 	}

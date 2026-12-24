@@ -381,3 +381,12 @@ regressions:
       - src/omnisearch/fetchers/**
       - src/omnisearch/config.py
       - src/omnisearch/runtime.py
+  - id: go-search-cache-and-google-links
+    suite: unit_go_daemon
+    description: Verify concurrent search caching, cancellation, quota classification and Google result link resolution
+    trigger_paths:
+      - go/internal/services/search*.go
+      - go/internal/providers/browser.go
+      - go/internal/providers/google_links*.go
+      - go/internal/providers/api_http*.go
+      - go/internal/rustcore/client.go

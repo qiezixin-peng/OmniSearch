@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -159,4 +160,27 @@ func TestRustCoreIPCContractsAndRecovery(t *testing.T) {
 	if err != nil || val.Valid || time.Since(start) > 2*time.Second {
 		t.Fatalf("ValidateJSONSchema ReDoS check failed: %+v err=%v elapsed=%s", val, err, time.Since(start))
 	}
+}
+
+func TestConcurrentRecoveryAfterWorkerRetirement(t *testing.T) {
+	client, err := NewClient(testCoreBinary(t), 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	w := client.pool[0]
+	w.mu.Lock()
+	var group sync.WaitGroup
+	for i := range 16 {
+		group.Go(func() {
+			host := strings.Repeat("a", i+1) + ".example.org"
+			hosts, err := client.ExtractSiteHosts(t.Context(), "site:"+host, "")
+			if err != nil || len(hosts) != 1 || hosts[0] != host {
+				t.Errorf("expected %s, got %v (%v)", host, hosts, err)
+			}
+		})
+	}
+	w.kill()
+	w.mu.Unlock()
+	group.Wait()
 }

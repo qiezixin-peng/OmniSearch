@@ -44,7 +44,7 @@ type worker struct {
 	stdin  io.WriteCloser
 	reader *bufio.Reader
 	mu     sync.Mutex
-	dead   bool
+	dead   atomic.Bool
 }
 
 type Client struct {
@@ -146,7 +146,7 @@ func (c *Client) spawn() (*worker, error) {
 }
 
 func (w *worker) kill() {
-	w.dead = true
+	w.dead.Store(true)
 	_ = w.stdin.Close()
 	if w.cmd != nil && w.cmd.Process != nil {
 		_ = w.cmd.Process.Kill()
@@ -163,7 +163,7 @@ func (c *Client) acquireWorker() (*worker, int, error) {
 	idx := c.rr % len(c.pool)
 	c.rr++
 	w := c.pool[idx]
-	if w == nil || w.dead {
+	if w == nil || w.dead.Load() {
 		nw, err := c.spawn()
 		if err != nil {
 			return nil, -1, err
@@ -183,24 +183,26 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	}
 	line = append(line, '\n')
 
-	w, idx, err := c.acquireWorker()
-	if err != nil {
-		return err
+	// A previous caller can retire a worker while we wait. Reacquire
+	// through the pool without taking its mutex under the worker lock.
+	var w *worker
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		w, _, err = c.acquireWorker()
+		if err != nil {
+			return err
+		}
+		w.mu.Lock()
+		if !w.dead.Load() {
+			break
+		}
+		w.mu.Unlock()
 	}
-	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if w.dead {
-		c.mu.Lock()
-		nw, serr := c.spawn()
-		if serr == nil {
-			c.pool[idx] = nw
-		}
-		c.mu.Unlock()
-		if serr != nil {
-			return serr
-		}
-		w = nw
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 
 	type readResult struct {

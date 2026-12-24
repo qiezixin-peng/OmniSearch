@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"net/url"
 	"os"
 	"regexp"
@@ -32,13 +31,8 @@ type sourceState struct {
 	lastFailureAt       *time.Time
 }
 
-type cacheEntry struct {
-	expiresAt time.Time
-	records   []domain.SearchResult
-	failure   *domain.SourceFailure
-}
-
 type searchOutcome struct {
+	keys    []string
 	records []domain.SearchResult
 	failure *domain.SourceFailure
 }
@@ -57,9 +51,10 @@ type MultiSourceSearchService struct {
 	telemetry           *storage.ProviderTelemetryRepository
 	staleFallbackLoader func(ctx context.Context, sourceID string, cmd domain.QuickSearchCommand) ([]domain.SearchResult, error)
 
-	cacheMu sync.Mutex
-	cache   map[string]cacheEntry
-	flight  singleflight.Group
+	cacheMu    sync.Mutex
+	cache      map[string]cacheEntry
+	cacheStats cacheCounters
+	flight     singleflight.Group
 }
 
 func NewMultiSourceSearchService(
@@ -227,7 +222,7 @@ func (s *MultiSourceSearchService) Search(ctx context.Context, cmd domain.QuickS
 		sources = s.SelectDefaultSources(ctx, cmd.Query, cmd.Domain)
 	}
 	var targetHosts []string
-	if s.rust != nil {
+	if s.rust != nil && (cmd.Domain != "" || strings.Contains(strings.ToLower(cmd.Query), "site:")) {
 		if h, err := s.rust.ExtractSiteHosts(ctx, cmd.Query, cmd.Domain); err == nil {
 			targetHosts = h
 		}
@@ -270,16 +265,18 @@ func (s *MultiSourceSearchService) Search(ctx context.Context, cmd domain.QuickS
 	wg.Wait()
 
 	all := []domain.SearchResult{}
+	keys := []string{}
 	failures := []domain.SourceFailure{}
 	for _, oc := range outcomes {
 		all = append(all, oc.records...)
+		keys = append(keys, oc.keys...)
 		if oc.failure != nil {
 			failures = append(failures, *oc.failure)
 		}
 	}
 	return domain.QuickSearchResponse{
 		Query:    cmd.Query,
-		Results:  s.MergeRecords(ctx, all),
+		Results:  mergeByKey(all, keys),
 		Failures: failures,
 	}
 }
@@ -292,59 +289,11 @@ func (s *MultiSourceSearchService) searchOne(ctx context.Context, sourceID strin
 			SourceID: sourceID, AdapterID: "unknown", Code: "NOT_AVAILABLE", Message: "source has no configured runtime adapter",
 		}}
 	}
-	key := fmt.Sprintf("%s|%s|%s|%d|%s", sourceID, strings.Join(strings.Fields(strings.ToLower(cmd.Query)), " "), strings.ToLower(cmd.Language), cmd.MaxResultsPerSource, strings.ToLower(cmd.Domain))
-	if s.cacheTTL > 0 {
-		s.cacheMu.Lock()
-		if entry, exists := s.cache[key]; exists {
-			if entry.expiresAt.After(time.Now()) {
-				s.cacheMu.Unlock()
-				return searchOutcome{records: entry.records, failure: entry.failure}
-			}
-			delete(s.cache, key)
-		}
-		s.cacheMu.Unlock()
-	}
-
-	val, _, _ := s.flight.Do(key, func() (any, error) {
-		return s.searchUncached(ctx, sourceID, cmd, a), nil
-	})
-	oc := val.(searchOutcome)
-	if (oc.failure == nil || len(oc.records) > 0) && s.cacheTTL > 0 {
-		s.cacheMu.Lock()
-		now := time.Now()
-		if len(s.cache) >= s.cacheMaxEntries {
-			for k, v := range s.cache {
-				if !v.expiresAt.After(now) {
-					delete(s.cache, k)
-				}
-			}
-			for len(s.cache) >= s.cacheMaxEntries {
-				for k := range s.cache {
-					delete(s.cache, k)
-					break
-				}
-			}
-		}
-		s.cache[key] = cacheEntry{
-			expiresAt: now.Add(s.cacheTTL),
-			records:   oc.records,
-			failure:   oc.failure,
-		}
-		s.cacheMu.Unlock()
-	}
-	return oc
+	return s.searchCached(ctx, sourceID, cmd, a)
 }
 
 func (s *MultiSourceSearchService) searchUncached(ctx context.Context, sourceID string, cmd domain.QuickSearchCommand, a providers.ProviderAdapter) searchOutcome {
 	caps := a.Capabilities()
-	if caps.Channel == domain.ChannelBrowser {
-		select {
-		case s.browserSem <- struct{}{}:
-			defer func() { <-s.browserSem }()
-		case <-ctx.Done():
-			return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "CANCELLED", Message: ctx.Err().Error(), Retryable: true}}
-		}
-	}
 	st := s.states[sourceID]
 	st.mu.Lock()
 	if st.openUntil.After(time.Now()) {
@@ -368,10 +317,24 @@ func (s *MultiSourceSearchService) searchUncached(ctx context.Context, sourceID 
 	}
 	if lim := s.limiters[sourceID]; lim != nil {
 		lCtx, lCancel := context.WithTimeout(ctx, timeout)
-		_ = lim.Wait(lCtx)
+		err := lim.Wait(lCtx)
 		lCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return cancelledSearch(sourceID, caps.AdapterID, ctx.Err())
+			}
+			return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "RATE_LIMITED", Message: err.Error(), Retryable: true}}
+		}
 	}
-
+	// Waiting for this source must not consume a global browser slot.
+	if caps.Channel == domain.ChannelBrowser {
+		select {
+		case s.browserSem <- struct{}{}:
+			defer func() { <-s.browserSem }()
+		case <-ctx.Done():
+			return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "CANCELLED", Message: ctx.Err().Error(), Retryable: true}}
+		}
+	}
 	queryText := cmd.Query
 	if !caps.SupportsDomainFilter && s.rust != nil {
 		if rw, err := s.rust.RewriteNativeQuery(ctx, cmd.Query, sourceID); err == nil && rw != "" {
@@ -390,6 +353,9 @@ func (s *MultiSourceSearchService) searchUncached(ctx context.Context, sourceID 
 		Domain:     cmd.Domain,
 	})
 	latMS := int(time.Since(started).Milliseconds())
+	if ctx.Err() != nil {
+		return cancelledSearch(sourceID, caps.AdapterID, ctx.Err())
+	}
 	if err != nil {
 		code := "ADAPTER_ERROR"
 		retryable := false
@@ -532,9 +498,14 @@ func isDigits(s string) bool {
 }
 
 func (s *MultiSourceSearchService) MergeRecords(ctx context.Context, records []domain.SearchResult) []domain.MergedSearchResult {
-	buckets := map[string][]domain.SearchResult{}
-	order := []string{}
-	for _, r := range records {
+	return mergeByKey(records, s.canonicalKeys(ctx, records))
+}
+
+// Compute canonical identifiers once per source response, then reuse them on
+// cache hits without changing the order of records or their occurrences.
+func (s *MultiSourceSearchService) canonicalKeys(ctx context.Context, records []domain.SearchResult) []string {
+	keys := make([]string, len(records))
+	for i, r := range records {
 		key := ""
 		if s.rust != nil {
 			if rk, err := s.rust.CanonicalKey(ctx, r); err == nil && rk != "" {
@@ -544,6 +515,16 @@ func (s *MultiSourceSearchService) MergeRecords(ctx context.Context, records []d
 		if key == "" {
 			key = CanonicalKeyLocal(r)
 		}
+		keys[i] = key
+	}
+	return keys
+}
+
+func mergeByKey(records []domain.SearchResult, keys []string) []domain.MergedSearchResult {
+	buckets := map[string][]domain.SearchResult{}
+	order := []string{}
+	for i, r := range records {
+		key := keys[i]
 		if _, exists := buckets[key]; !exists {
 			order = append(order, key)
 		}

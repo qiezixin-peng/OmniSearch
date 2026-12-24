@@ -134,6 +134,11 @@ func (h *HTTPHelper) doAttempts(ctx context.Context, client *http.Client, method
 			sleepCtx(ctx, h.RetryBase<<attempt)
 			continue
 		}
+		// Only classify a GitHub 403 as throttling with explicit quota evidence.
+		if lastStatus == http.StatusForbidden && strings.EqualFold(req.URL.Hostname(), "api.github.com") &&
+			(resp.Header.Get("X-RateLimit-Remaining") == "0" || parseRetryAfter(resp.Header.Get("Retry-After")) > 0) {
+			return nil, lastStatus, NewProviderError("RATE_LIMITED", "GitHub API rate limit reached", true)
+		}
 		if lastStatus != 429 && lastStatus != 500 && lastStatus != 502 && lastStatus != 503 && lastStatus != 504 {
 			return raw, lastStatus, nil
 		}

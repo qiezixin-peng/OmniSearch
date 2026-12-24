@@ -511,6 +511,7 @@ func (r *Runtime) RuntimeDiagnostics() map[string]any {
 		"stealth_sidecar": r.Sidecar.Diagnostics(),
 		"sticky_proxy":    r.Proxy.Diagnostics(),
 		"doh_cache":       security.DoHCacheStats(),
+		"search_cache":    r.Search.cacheDiagnostics(),
 		"firecrawl":       map[string]any{"configured": r.Firecrawl.Configured(), "target": r.Firecrawl.TargetKind()},
 		"ego_browser":     map[string]any{"available": r.Ego.Available()},
 	}
