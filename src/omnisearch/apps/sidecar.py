@@ -27,6 +27,7 @@ from fastapi.responses import JSONResponse
 from pydantic import Field, HttpUrl, ValidationError, field_validator, model_validator
 
 from omnisearch import __version__
+from omnisearch.apps.sidecar_health import register_health_routes
 from omnisearch.config import Settings, get_settings
 from omnisearch.domain.models import StrictModel
 from omnisearch.fetchers.base import FetchPolicyError
@@ -306,16 +307,6 @@ def _serialize_document(document: FetchedDocument) -> dict[str, Any]:
     return payload
 
 
-def _pool_stats(fetcher: Any) -> dict[str, Any]:
-    if fetcher is None:
-        return {}
-    stats_fn = getattr(fetcher, "pool_stats", None)
-    if callable(stats_fn):
-        result = stats_fn()
-        return dict(result) if isinstance(result, Mapping) else {}
-    return {}
-
-
 @dataclass
 class SidecarState:
     settings: Settings
@@ -590,23 +581,7 @@ def create_sidecar_app(
             state.in_flight_requests = max(0, state.in_flight_requests - 1)
             state.last_completed_at = state.clock()
 
-    @app.get("/v1/ready")
-    def ready() -> dict[str, bool]:
-        return {"ready": True}
-
-    @app.get("/health")
-    def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "version": __version__,
-            "backends": state.available_backends(),
-            "pool_stats": {
-                "patchright": _pool_stats(state.patchright),
-                "scrapling": _pool_stats(state.scrapling),
-            },
-            "active_interact_sessions": len(state.interact_sessions),
-            "idle_seconds": state.current_idle_seconds(),
-        }
+    register_health_routes(app, state)
 
     @app.post("/v1/fetch")
     async def fetch_url(command: SidecarFetchRequest):
@@ -660,7 +635,8 @@ def create_sidecar_app(
                     retry_delay_ms=command.retry_delay_ms,
                 )
                 validate_profile(fetch_req)
-                document = await fetcher.fetch(fetch_req)
+                async with asyncio.timeout(command.timeout_ms / 1000):
+                    document = await fetcher.fetch(fetch_req)
             await state.url_validator(str(document.final_url))
         except UnsafeUrlError as error:
             return _error_response(422, "UNSAFE_URL", str(error))

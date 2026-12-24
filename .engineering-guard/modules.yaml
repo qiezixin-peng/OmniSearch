@@ -117,6 +117,7 @@ modules:
       - src/omnisearch/apps/mcp/server.py
       - src/omnisearch/apps/mcp/vnext_tools.py
       - src/omnisearch/apps/sidecar.py
+      - src/omnisearch/apps/sidecar_health.py
     contracts:
       - omnisearch-rest-api
       - omnisearch-mcp-tools

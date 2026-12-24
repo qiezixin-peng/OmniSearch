@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -16,6 +17,7 @@ import uvicorn
 from omnisearch.apps.sidecar import create_sidecar_app
 from omnisearch.config import Settings
 from omnisearch.fetchers.models import FetchedDocument, FetchRequest
+from omnisearch.storage.database import Database
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,9 +88,6 @@ def _stdio_exchange(proc: subprocess.Popen[str], payload: dict[str, Any]) -> dic
 def test_mcp_stdio_full_and_lite_parity(tmp_path: Path) -> None:
     env = _base_env(tmp_path)
 
-    from omnisearch.storage.database import Database
-    import sqlite3
-
     # Build the pre-migration schema with the actual Python ORM.
     db = Database(env["OMNISEARCH_DATABASE_URL"])
     db.create_schema()
@@ -146,7 +145,9 @@ def test_mcp_stdio_full_and_lite_parity(tmp_path: Path) -> None:
         with sqlite3.connect(tmp_path / "parity.db") as conn:
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
-                status = conn.execute("SELECT status FROM worker_jobs WHERE id='probe'").fetchone()[0]
+                status = conn.execute(
+                    "SELECT status FROM worker_jobs WHERE id='probe'"
+                ).fetchone()[0]
                 if status == "completed":
                     break
                 time.sleep(0.1)

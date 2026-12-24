@@ -109,6 +109,8 @@ def test_auth_required_and_health_contract(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
+        assert client.get("/v1/ready").status_code == 401
+        assert client.get("/v1/ready", headers={SIDECAR_TOKEN_HEADER: "secret-token"}).is_success
         health = client.get("/health")
         assert health.status_code == 200
         body = health.json()
