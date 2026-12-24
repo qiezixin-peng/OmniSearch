@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -409,17 +410,20 @@ func (s *Server) registerAll() {
 		}, "queries"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			qs := strSliceArg(args, "queries")
+			if len(qs) < 1 || len(qs) > 50 {
+				return nil, fmt.Errorf("expected 1..50 queries")
+			}
 			srcs := strSliceArg(args, "sources")
 			lang := strArg(args, "language")
 			maxRes := intArg(args, "max_results_per_source", 10)
 			out := make([]domain.QuickSearchResponse, len(qs))
-			for i, q := range qs {
+			runBatch(qs, func(i int, q string) {
 				chosen := srcs
 				if chosen == nil {
 					chosen = s.rt.Search.SelectDefaultSources(ctx, q, "")
 				}
 				out[i] = s.rt.Search.Search(ctx, domain.QuickSearchCommand{Query: q, Sources: chosen, Language: lang, MaxResultsPerSource: maxRes})
-			}
+			})
 			return out, nil
 		})
 
@@ -459,19 +463,38 @@ func (s *Server) registerAll() {
 				if rt == "" {
 					rt = "web_page"
 				}
+				ids := map[string]string{}
+				if raw, ok := m["external_identifiers"].(map[string]any); ok {
+					for k, v := range raw {
+						if value, ok := v.(string); ok {
+							ids[k] = value
+						}
+					}
+				}
 				recs = append(recs, domain.SearchResult{
 					ID: uuid.NewString(), SourceID: sid, AdapterID: dp + "_import",
 					Channel: domain.ChannelBrowser, ResultType: rt, Title: title, URL: u,
-					RetrievedAt: time.Now().UTC(), Authors: []string{}, ExternalIdentifiers: map[string]string{},
-					RawPayload: map[string]any{"discovery_path": dp},
+					RetrievedAt: time.Now().UTC(), Authors: []string{}, ExternalIdentifiers: ids, Snippet: domain.StrPtr(strArg(m, "snippet")), OriginalLanguage: domain.StrPtr(strArg(m, "language")),
+					RawPayload: map[string]any{"discovery_path": dp, "query": strArg(m, "query")},
 				})
 			}
 			merged := s.rt.Search.MergeRecords(ctx, recs)
-			return map[string]any{"count": len(merged), "results": merged}, nil
+			items := make([]map[string]any, 0, len(merged))
+			for _, group := range merged {
+				paths, queries := []string{}, []string{}
+				for _, rec := range group.Occurrences {
+					paths = appendUnique(paths, strArg(rec.RawPayload, "discovery_path"))
+					queries = appendUnique(queries, strArg(rec.RawPayload, "query"))
+				}
+				items = append(items, map[string]any{"canonical_key": group.CanonicalKey, "primary": group.Primary, "occurrences": group.Occurrences, "discovery_paths": paths, "queries": queries})
+			}
+			return map[string]any{"count": len(items), "input_count": len(recs), "unique_count": len(items), "duplicates_removed": len(recs) - len(items), "results": items, "agent_next_action": "Review remaining near-duplicates before synthesis."}, nil
 		})
 
 	reg("research_start", "Create a multilingual research task.",
 		objSchema(map[string]any{
+			"sub_questions":      map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			"queries":            map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
 			"question":           map[string]any{"type": "string"},
 			"original_language":  map[string]any{"type": "string", "default": "auto"},
 			"max_rounds":         map[string]any{"type": "integer", "default": 3},
@@ -483,23 +506,21 @@ func (s *Server) registerAll() {
 			b.MaxRounds = intArg(args, "max_rounds", 3)
 			b.MaxQueries = intArg(args, "max_queries", 40)
 			b.MaxPagesToFetch = intArg(args, "max_pages_to_fetch", 30)
-			task, err := s.rt.Repository.Create(ctx, domain.ResearchCreate{
-				Question: strArg(args, "question"), OriginalLanguage: strArg(args, "original_language"), Budget: &b,
-			})
-			if err != nil {
-				return nil, err
-			}
-			_ = s.rt.Research.PlanIfNeeded(ctx, task.ID)
-			_, _ = s.rt.Jobs.Enqueue(ctx, "research", map[string]any{"research_id": task.ID}, "research:"+task.ID)
-			return map[string]any{"research_id": task.ID, "status": "planned"}, nil
+			return s.startResearch(ctx, args, b)
 		})
 
 	reg("research_continue", "Continue a partially completed persisted research task.",
 		objSchema(map[string]any{"research_id": map[string]any{"type": "string"}}, "research_id"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			rid := strArg(args, "research_id")
-			_, _ = s.rt.Jobs.Enqueue(ctx, "research", map[string]any{"research_id": rid}, "research-cont:"+rid+":"+uuid.NewString()[:8])
-			return map[string]any{"research_id": rid, "status": "queued"}, nil
+			if _, err := s.rt.Repository.Get(ctx, rid); err != nil {
+				return nil, err
+			}
+			job, err := s.rt.Jobs.Enqueue(ctx, "research", map[string]any{"research_id": rid}, "research-cont:"+rid+":"+uuid.NewString()[:8])
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"research_id": rid, "job_id": job, "status": "queued"}, nil
 		})
 
 	reg("research_cancel", "Cancel a queued or running research task.",
@@ -528,7 +549,7 @@ func (s *Server) registerAll() {
 				"current_round":  task.CurrentRound,
 				"summary":        s.rt.Repository.SearchSummary(ctx, rid),
 				"query_progress": s.rt.Repository.QueryProgress(ctx, rid),
-				"events_count":   len(evs),
+				"events_count":   len(evs), "events": evs, "task": task, "search_summary": s.rt.Repository.SearchSummary(ctx, rid), "coverage_matrix": s.rt.Repository.CoverageMatrix(ctx, rid),
 			}, nil
 		})
 
@@ -536,34 +557,18 @@ func (s *Server) registerAll() {
 		objSchema(map[string]any{"research_id": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer", "default": 100}}, "research_id"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			rid := strArg(args, "research_id")
-			task, err := s.rt.Repository.Get(ctx, rid)
-			if err != nil {
-				return nil, err
-			}
-			records, _ := s.rt.Repository.ResultRecords(ctx, rid, intArg(args, "limit", 100))
-			return map[string]any{"research_id": rid, "status": string(task.Status), "summary": s.rt.Repository.SearchSummary(ctx, rid), "results": records}, nil
+			return s.rt.ResearchResult(ctx, rid, intArg(args, "limit", 100))
 		})
 
 	reg("get_evidence", "Rate a research task's result sources from E1 to E5.",
 		objSchema(map[string]any{"research_id": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer", "default": 100}}, "research_id"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			rid := strArg(args, "research_id")
-			records, err := s.rt.Repository.ResultRecords(ctx, rid, intArg(args, "limit", 100))
+			result, err := s.rt.ResearchResult(ctx, rid, intArg(args, "limit", 100))
 			if err != nil {
 				return nil, err
 			}
-			ev := []map[string]any{}
-			for _, rec := range records {
-				if s.rt.Rust != nil {
-					sid, _ := rec["source_id"].(string)
-					rt, _ := rec["result_type"].(string)
-					u, _ := rec["url"].(string)
-					if a, err := s.rt.Rust.EvaluateEvidence(ctx, domain.EvidenceItem{SourceID: sid, ResultType: rt, URL: u}); err == nil {
-						ev = append(ev, map[string]any{"result_id": rec["result_id"], "url": u, "assessment": a})
-					}
-				}
-			}
-			return map[string]any{"research_id": rid, "evidence": ev}, nil
+			return map[string]any{"research_id": rid, "evidence": result["results"]}, nil
 		})
 
 	reg("verify_claim", "Cross-check an explicit claim against Agent-selected evidence stances.",
@@ -573,8 +578,11 @@ func (s *Server) registerAll() {
 		})
 
 	reg("evaluate_search_quality", "Compute reproducible retrieval and citation quality metrics.",
-		objSchema(map[string]any{"retrieved_keys": map[string]any{"type": "array"}, "relevant_keys": map[string]any{"type": "array"}, "k": map[string]any{"type": "integer", "default": 10}}, "retrieved_keys", "relevant_keys"),
+		objSchema(map[string]any{"source_ids": map[string]any{"type": "array"}, "languages": map[string]any{"type": "array"}, "primary_flags": map[string]any{"type": "array"}, "citation_checks": map[string]any{"type": "array"}, "retrieved_keys": map[string]any{"type": "array"}, "relevant_keys": map[string]any{"type": "array"}, "k": map[string]any{"type": "integer", "default": 10}}, "retrieved_keys", "relevant_keys"),
 		func(ctx context.Context, args map[string]any) (any, error) {
+			if s.rt.Rust == nil {
+				return nil, fmt.Errorf("Rust core unavailable")
+			}
 			return s.rt.Rust.EvaluateQuality(ctx, args)
 		})
 
@@ -602,35 +610,44 @@ func (s *Server) registerAll() {
 		})
 
 	reg("fetch_batch", "Fetch and persist several public pages or PDFs concurrently.",
-		objSchema(map[string]any{"urls": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "urls"),
+		objSchema(map[string]any{"use_browser_fallback": map[string]any{"type": "boolean", "default": true}, "solve_cloudflare": map[string]any{"type": "boolean", "default": true}, "urls": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "urls"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			urls := strSliceArg(args, "urls")
-			out := make([]map[string]any, 0, len(urls))
-			for _, u := range urls {
-				doc, err := s.rt.Acquisition.Fetch(ctx, services.AcquisitionRequest{URL: u})
-				if err != nil {
-					out = append(out, map[string]any{"url": u, "error": err.Error()})
-					continue
-				}
-				st, _ := s.rt.Documents.Store(ctx, doc, "", "")
-				out = append(out, map[string]any{"document": doc, "stored": st})
+			if len(urls) < 1 || len(urls) > 50 {
+				return nil, fmt.Errorf("expected 1..50 urls")
 			}
+			out := make([]map[string]any, len(urls))
+			browser, solve := boolArg(args, "use_browser_fallback", true), boolArg(args, "solve_cloudflare", true)
+			runBatch(urls, func(i int, u string) {
+				doc, err := s.rt.Acquisition.Fetch(ctx, services.AcquisitionRequest{URL: u, UseBrowserFallback: &browser, SolveCloudflare: &solve})
+				if err != nil {
+					out[i] = map[string]any{"url": u, "error": err.Error()}
+					return
+				}
+				st, err := s.rt.Documents.Store(ctx, doc, "", "")
+				if err != nil {
+					out[i] = map[string]any{"url": u, "error": err.Error()}
+					return
+				}
+				out[i] = map[string]any{"document": doc, "stored": st}
+			})
 			return out, nil
 		})
 
 	reg("crawl_site", "Recursively fetch and persist a public site's pages with explicit budgets.",
 		objSchema(map[string]any{
-			"seed_url":    map[string]any{"type": "string"},
-			"max_pages":   map[string]any{"type": "integer", "default": 20},
-			"max_depth":   map[string]any{"type": "integer", "default": 2},
-			"concurrency": map[string]any{"type": "integer", "default": 4},
-			"same_host":   map[string]any{"type": "boolean", "default": true},
+			"seed_url":             map[string]any{"type": "string"},
+			"max_pages":            map[string]any{"type": "integer", "default": 20},
+			"max_depth":            map[string]any{"type": "integer", "default": 2},
+			"concurrency":          map[string]any{"type": "integer", "default": 4},
+			"use_browser_fallback": map[string]any{"type": "boolean", "default": true}, "solve_cloudflare": map[string]any{"type": "boolean", "default": true}, "allowed_domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "same_host": map[string]any{"type": "boolean", "default": true},
 		}, "seed_url"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			sh := boolArg(args, "same_host", true)
+			browser, solve := boolArg(args, "use_browser_fallback", true), boolArg(args, "solve_cloudflare", true)
 			return s.rt.Crawler.Crawl(ctx, services.CrawlRequest{
 				SeedURL: strArg(args, "seed_url"), MaxPages: intArg(args, "max_pages", 20),
-				MaxDepth: intArg(args, "max_depth", 2), Concurrency: intArg(args, "concurrency", 4), SameHost: &sh,
+				MaxDepth: intArg(args, "max_depth", 2), Concurrency: intArg(args, "concurrency", 4), SameHost: &sh, AllowedDomains: strSliceArg(args, "allowed_domains"), UseBrowserFallback: &browser, SolveCloudflare: &solve,
 			})
 		})
 
@@ -648,8 +665,23 @@ func (s *Server) registerAll() {
 
 	reg("list_sources", "List search sources, adapter reliability classes and live availability.",
 		objSchema(map[string]any{}),
-		func(_ context.Context, _ map[string]any) (any, error) {
-			return s.rt.Registry.List("", ""), nil
+		func(ctx context.Context, _ map[string]any) (any, error) {
+			health := map[string]domain.SourceHealth{}
+			for _, h := range s.rt.Search.Health(ctx) {
+				health[h.SourceID] = h
+			}
+			type source struct {
+				domain.SourceDefinition
+				Runtime domain.SourceHealth `json:"runtime"`
+				Auto    bool                `json:"auto_selectable"`
+			}
+			result := []source{}
+			for _, d := range s.rt.Registry.List("", "") {
+				h := health[d.SourceID]
+				h.SourceID = d.SourceID
+				result = append(result, source{d, h, h.Configured && h.Healthy})
+			}
+			return result, nil
 		})
 
 	reg("get_source_health", "Report runtime configuration and health for active source adapters.",
@@ -671,13 +703,14 @@ func (s *Server) registerAll() {
 
 	reg("map_site", "Discover and optionally rank public URLs on a website using robots.txt, XML sitemaps, and landing-page links.",
 		objSchema(map[string]any{
-			"seed_url":           map[string]any{"type": "string"},
-			"search":             map[string]any{"type": "string"},
-			"max_urls":           map[string]any{"type": "integer", "default": 200},
-			"include_subdomains": map[string]any{"type": "boolean", "default": false},
+			"seed_url":    map[string]any{"type": "string"},
+			"search":      map[string]any{"type": "string"},
+			"max_urls":    map[string]any{"type": "integer", "default": 200},
+			"use_sitemap": map[string]any{"type": "boolean", "default": true}, "use_page_links": map[string]any{"type": "boolean", "default": true}, "respect_robots_txt": map[string]any{"type": "boolean", "default": true}, "include_subdomains": map[string]any{"type": "boolean", "default": false},
 		}, "seed_url"),
 		func(ctx context.Context, args map[string]any) (any, error) {
-			return s.rt.SiteMapper.Map(ctx, services.SiteMapRequest{
+			sm, links, robots := boolArg(args, "use_sitemap", true), boolArg(args, "use_page_links", true), boolArg(args, "respect_robots_txt", true)
+			return s.rt.SiteMapper.Map(ctx, services.SiteMapRequest{UseSitemap: &sm, UsePageLinks: &links, RespectRobotsTxt: &robots,
 				SeedURL: strArg(args, "seed_url"), Search: strArg(args, "search"),
 				MaxURLs: intArg(args, "max_urls", 200), IncludeSubdomains: boolArg(args, "include_subdomains", false),
 			})
@@ -741,4 +774,15 @@ func (s *Server) registerAll() {
 			closed, _ := s.rt.Interactor.Close(ctx, sid)
 			return map[string]any{"session_id": sid, "closed": closed}, nil
 		})
+}
+
+// Bound parallel work while preserving caller order through indexed writes.
+func runBatch(values []string, run func(int, string)) {
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i, v := range values {
+		sem <- struct{}{}
+		wg.Go(func() { defer func() { <-sem }(); run(i, v) })
+	}
+	wg.Wait()
 }

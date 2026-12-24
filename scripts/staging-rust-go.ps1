@@ -15,17 +15,17 @@ $RustCoreExe = Join-Path $ProjectRoot "bin\omnisearch-core.exe"
 $EnvFile = Join-Path $ProjectRoot ".env"
 
 function Get-DotEnvValue([string]$Key) {
-    if (-not (Test-Path -LiteralPath $EnvFile)) {
-        return $null
+    $Inherited = [Environment]::GetEnvironmentVariable($Key, "Process")
+    if ($null -ne $Inherited) { return $Inherited }
+    if (-not (Test-Path -LiteralPath $EnvFile)) { return $null }
+    $Value = $null
+    foreach ($Line in (Get-Content -LiteralPath $EnvFile -Encoding utf8)) {
+        if ($Line.Trim() -cmatch ('^(?:export )?\s*' + [Regex]::Escape($Key) + '\s*=(.*)$')) {
+            $Value = $Matches[1].Trim()
+            if ($Value -match '^([\x22\x27])(.*)\1$') { $Value = $Matches[2] }
+        }
     }
-    $Pattern = '^{0}=' -f [Regex]::Escape($Key)
-    $Line = Get-Content -LiteralPath $EnvFile -Encoding utf8 |
-        Where-Object { $_ -match $Pattern } |
-        Select-Object -First 1
-    if (-not $Line) {
-        return $null
-    }
-    return ($Line -split '=', 2)[1].Trim().Trim('"').Trim("'")
+    return $Value
 }
 
 function Resolve-ProjectAnchoredPath([string]$RawPath) {
@@ -56,6 +56,14 @@ $ProductionRuntimeRoot = [IO.Path]::GetFullPath(
 ).TrimEnd('\', '/')
 
 function Assert-NotProductionPath([string]$Label, [string]$CandidatePath) {
+    $Cursor = [IO.Path]::GetFullPath($CandidatePath)
+    while ($Cursor) {
+        if ((Test-Path -LiteralPath $Cursor) -and
+            ((Get-Item -LiteralPath $Cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing staging path through reparse point: $Label"
+        }
+        $Cursor = [IO.Path]::GetDirectoryName($Cursor)
+    }
     if ((Test-PathInsideRoot $CandidatePath $ProductionRoot) -or
         (Test-PathInsideRoot $CandidatePath $ProductionRuntimeRoot)) {
         throw "Refusing to run staging Rust+Go daemon with $Label inside Production path: $CandidatePath"
@@ -92,7 +100,11 @@ if (-not [string]::IsNullOrWhiteSpace($DatabaseUrl) -and
     }
 }
 
-$ForbiddenPorts = @(8000, 8010, 1200, 17897, 19097)
+if ($DatabaseUrl -and $DatabaseUrl -notmatch '^sqlite(?:\+pysqlite)?:///') {
+    throw "Staging requires an isolated SQLite database"
+}
+if (Get-DotEnvValue "OMNISEARCH_SIDECAR_URL") { throw "Staging requires its own sidecar" }
+$ForbiddenPorts = @(8000, 8010, 1200, 17897, 19097, 17997, 19197, 18020)
 if (($ApiPort -le 0) -or ($McpPort -le 0) -or ($ApiPort -eq $McpPort) -or
     ($ForbiddenPorts -contains $ApiPort) -or ($ForbiddenPorts -contains $McpPort)) {
     throw "Refusing invalid or production-reserved ports (ApiPort=$ApiPort, McpPort=$McpPort)."
@@ -153,7 +165,7 @@ function Start-Daemon {
     if (-not (Test-Path -LiteralPath $DaemonExe)) {
         throw "Missing Go daemon binary: $DaemonExe"
     }
-    if ((Test-ApiHealth) -and (Test-McpHealth)) {
+    if ((Get-DaemonProcess) -and (Test-ApiHealth) -and (Test-McpHealth)) {
         if (-not $Quiet) { Write-Host "omnisearchd staging already healthy (API=$ApiPort, MCP=$McpPort)" }
         return
     }
@@ -161,19 +173,35 @@ function Start-Daemon {
     $StdOut = Join-Path $LogDir "omnisearchd.stdout.log"
     $StdErr = Join-Path $LogDir "omnisearchd.stderr.log"
     $EnvVars = @{
+        "OMNISEARCH_ENV" = "staging"
+        "OMNISEARCH_OBJECT_STORE_BACKEND" = "local"
+        "OMNISEARCH_API_HOST" = "127.0.0.1"
+        "OMNISEARCH_MCP_HOST" = "127.0.0.1"
+        "OMNISEARCH_SIDECAR_HOST" = "127.0.0.1"
+        "OMNISEARCH_STICKY_PROXY_ENABLED" = "false"
+        "OMNISEARCH_STICKY_PROXY_PORT" = "17997"
+        "OMNISEARCH_STICKY_PROXY_CONTROLLER_PORT" = "19197"
         "OMNISEARCH_RUST_CORE_BINARY" = $(if (Test-Path -LiteralPath $RustCoreExe) { $RustCoreExe } else { Join-Path $ProjectRoot "rust\omnisearch-core\target\release\omnisearch-core.exe" })
         "OMNISEARCH_SIDECAR_PYTHON"   = (Join-Path $ProjectRoot ".venv\Scripts\python.exe")
         "OMNISEARCH_SIDECAR_PORT"     = "18020"
     }
-    foreach ($K in $EnvVars.Keys) {
-        [Environment]::SetEnvironmentVariable($K, $EnvVars[$K], "Process")
+    $Previous = @{}
+    try {
+        foreach ($K in $EnvVars.Keys) {
+            $Previous[$K] = [Environment]::GetEnvironmentVariable($K, "Process")
+            [Environment]::SetEnvironmentVariable($K, $EnvVars[$K], "Process")
+        }
+        $Args = @("serve", "--env-file", ('"' + $EnvFile + '"'), "--api-port", "$ApiPort", "--mcp-port", "$McpPort", "--mcp-profile", $McpProfile)
+        $Proc = Start-Process -FilePath $DaemonExe -ArgumentList $Args -WorkingDirectory $ProjectRoot -WindowStyle Hidden -RedirectStandardOutput $StdOut -RedirectStandardError $StdErr -PassThru
+    } finally {
+        foreach ($K in $Previous.Keys) {
+            [Environment]::SetEnvironmentVariable($K, $Previous[$K], "Process")
+        }
     }
-    $Args = @("serve", "--env-file", $EnvFile, "--api-port", "$ApiPort", "--mcp-port", "$McpPort", "--mcp-profile", $McpProfile)
-    $Proc = Start-Process -FilePath $DaemonExe -ArgumentList $Args -WorkingDirectory $ProjectRoot -WindowStyle Hidden -RedirectStandardOutput $StdOut -RedirectStandardError $StdErr -PassThru
     Set-Content -LiteralPath $PidFile -Value "$($Proc.Id)" -Encoding ascii
     $Deadline = (Get-Date).AddSeconds(15)
     while ((Get-Date) -lt $Deadline) {
-        if ((Test-ApiHealth) -and (Test-McpHealth)) {
+        if ((Get-DaemonProcess) -and (Test-ApiHealth) -and (Test-McpHealth)) {
             if (-not $Quiet) { Write-Host "omnisearchd staging healthy (PID=$($Proc.Id), API=$ApiPort, MCP=$McpPort, Profile=$McpProfile)" }
             return
         }
@@ -187,7 +215,7 @@ function Start-Daemon {
 
 switch ($Action) {
     "Start"  { Start-Daemon }
-    "Ensure" { if (-not ((Test-ApiHealth) -and (Test-McpHealth))) { Start-Daemon } }
+    "Ensure" { if (-not ((Get-DaemonProcess) -and (Test-ApiHealth) -and (Test-McpHealth))) { Start-Daemon } }
     "Stop"   { Stop-Daemon; if (-not $Quiet) { Write-Host "omnisearchd staging stopped" } }
     "Status" {
         $Proc = Get-DaemonProcess

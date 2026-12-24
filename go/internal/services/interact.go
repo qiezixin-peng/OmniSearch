@@ -18,8 +18,8 @@ import (
 )
 
 var (
-	sessionIDRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	windowsReserved  = map[string]bool{
+	sessionIDRe     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	windowsReserved = map[string]bool{
 		"CON": true, "PRN": true, "AUX": true, "NUL": true,
 		"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true, "COM6": true, "COM7": true, "COM8": true, "COM9": true,
 		"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true, "LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
@@ -56,9 +56,9 @@ type PageInteractResult struct {
 }
 
 type interactSession struct {
-	backend     string
-	lastURL     string
-	egoSpaceID  *int
+	backend    string
+	lastURL    string
+	egoSpaceID *int
 }
 
 type PageInteractionService struct {
@@ -164,6 +164,22 @@ func (s *PageInteractionService) Interact(ctx context.Context, req PageInteractR
 		finalURL = req.URL
 	}
 	if err := security.ValidatePublicURL(ctx, finalURL); err != nil {
+		delete(s.sessions, sid)
+		if backend == "ego" {
+			var space *int
+			if existing != nil {
+				space = existing.egoSpaceID
+			}
+			if f, ok := payload["taskSpaceId"].(float64); ok {
+				v := int(f)
+				space = &v
+			}
+			if space != nil {
+				_, _ = s.ego.Interact(ctx, "", nil, space, "OmniSearch close", 10000, false, true, nil)
+			}
+		} else {
+			_, _ = s.sidecar.CloseInteract(ctx, sid)
+		}
 		return PageInteractResult{}, err
 	}
 	rawHTML, _ := payload["html"].(string)

@@ -156,9 +156,42 @@ func ValidatePublicURL(ctx context.Context, rawURL string) error {
 		}
 		return nil
 	}
+	_, err = publicAddresses(ctx, host)
+	return err
+}
+
+// DialPublic connects to the exact validated IP. TLS still uses the URL hostname.
+func DialPublic(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := publicAddresses(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	var last error
+	for _, ip := range ips {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		if err == nil {
+			return conn, nil
+		}
+		last = err
+	}
+	return nil, last
+}
+
+func publicAddresses(ctx context.Context, host string) ([]string, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if !IsGlobalIP(addr) {
+			return nil, &UnsafeURLError{Message: "non-public IP"}
+		}
+		return []string{addr.String()}, nil
+	}
 	resolved, err := net.DefaultResolver.LookupHost(ctx, host)
 	if err != nil || len(resolved) == 0 {
-		return &UnsafeURLError{Message: fmt.Sprintf("URL host could not be resolved: %s", host)}
+		return nil, &UnsafeURLError{Message: fmt.Sprintf("URL host could not be resolved: %s", host)}
 	}
 	allFake := true
 	for _, ipStr := range resolved {
@@ -170,17 +203,17 @@ func ValidatePublicURL(ctx context.Context, rawURL string) error {
 	if allFake {
 		dohIPs, err := resolveDoH(ctx, host)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		resolved = dohIPs
 	}
 	for _, ipStr := range resolved {
 		addr, err := netip.ParseAddr(ipStr)
 		if err != nil || !IsGlobalIP(addr) {
-			return &UnsafeURLError{Message: fmt.Sprintf("URL resolves to a non-public address: %s", ipStr)}
+			return nil, &UnsafeURLError{Message: fmt.Sprintf("URL resolves to a non-public address: %s", ipStr)}
 		}
 	}
-	return nil
+	return resolved, nil
 }
 
 func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
@@ -207,36 +240,38 @@ func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
 		} `json:"Answer"`
 	}
 	var lastErr error
-	for _, endpoint := range dohEndpoints {
-		reqURL := fmt.Sprintf("%s?name=%s&type=A", endpoint, url.QueryEscape(hostname))
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("Accept", "application/dns-json")
-		resp, err := dohClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var payload dohResponse
-		decErr := json.NewDecoder(resp.Body).Decode(&payload)
-		status := resp.StatusCode
-		_ = resp.Body.Close()
-		if status < 200 || status >= 300 || decErr != nil {
-			lastErr = fmt.Errorf("DoH status=%d err=%v", status, decErr)
-			continue
-		}
-		ips := make([]string, 0, len(payload.Answer))
-		for _, ans := range payload.Answer {
-			if ans.Type == 1 && ans.Data != "" {
-				ips = append(ips, ans.Data)
+	for _, kind := range []string{"A", "AAAA"} {
+		for _, endpoint := range dohEndpoints {
+			reqURL := fmt.Sprintf("%s?name=%s&type=%s", endpoint, url.QueryEscape(hostname), kind)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+			if err != nil {
+				lastErr = err
+				continue
 			}
-		}
-		if len(ips) > 0 {
-			storeDoHCache(key, ips, time.Now())
-			return ips, nil
+			req.Header.Set("Accept", "application/dns-json")
+			resp, err := dohClient.Do(req)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			var payload dohResponse
+			decErr := json.NewDecoder(resp.Body).Decode(&payload)
+			status := resp.StatusCode
+			_ = resp.Body.Close()
+			if status < 200 || status >= 300 || decErr != nil {
+				lastErr = fmt.Errorf("DoH status=%d err=%v", status, decErr)
+				continue
+			}
+			ips := make([]string, 0, len(payload.Answer))
+			for _, ans := range payload.Answer {
+				if (ans.Type == 1 || ans.Type == 28) && ans.Data != "" {
+					ips = append(ips, ans.Data)
+				}
+			}
+			if len(ips) > 0 {
+				storeDoHCache(key, ips, time.Now())
+				return ips, nil
+			}
 		}
 	}
 	msg := "public DNS verification failed for proxy Fake-IP"

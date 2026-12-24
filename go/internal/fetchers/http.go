@@ -37,7 +37,9 @@ func (f *SafeHTTPFetcher) Fetch(ctx context.Context, req FetchRequest) (FetchedD
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	client := &http.Client{
+	transport := &http.Transport{DialContext: security.DialPublic, Proxy: nil, ForceAttemptHTTP2: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport,
 		Timeout: timeout,
 		CheckRedirect: func(r *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {

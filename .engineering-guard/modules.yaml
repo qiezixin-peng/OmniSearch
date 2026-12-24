@@ -140,6 +140,8 @@ modules:
       - go/cmd/omnisearch/main.go
       - go/internal/api/server.go
       - go/internal/mcp/server.go
+      - go/internal/mcp/planning.go
+      - go/internal/services/results.go
     contracts:
       - omnisearch-rest-api
       - omnisearch-mcp-tools

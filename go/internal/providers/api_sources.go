@@ -54,10 +54,10 @@ func (a *GitHubAdapter) Healthcheck(context.Context) bool { return true }
 func (a *GitHubAdapter) Search(ctx context.Context, req domain.SearchRequest) ([]domain.SearchResult, error) {
 	q := strings.Join(strings.Fields(req.Query), " ")
 	if len(q) > 256 {
-		if idx := strings.LastIndex(q[:256], " "); idx > 0 {
+		if idx := strings.LastIndex(truncateUTF8(q,256), " "); idx > 0 {
 			q = strings.TrimSpace(q[:idx])
 		} else {
-			q = q[:256]
+			q = truncateUTF8(q,256)
 		}
 	}
 	page := req.Cursor
@@ -857,7 +857,7 @@ func (a *BlueskyAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		snippet := it.Record.Text
 		titleText := snippet
 		if len(titleText) > 140 {
-			titleText = titleText[:140]
+			titleText = truncateUTF8(titleText,140)
 		}
 		if titleText == "" {
 			titleText = "Bluesky post"
@@ -1091,7 +1091,7 @@ func (a *InternetArchiveAdapter) Search(ctx context.Context, req domain.SearchRe
 			desc = strings.Join(parts, " ")
 		}
 		if len(desc) > 2000 {
-			desc = desc[:2000]
+			desc = truncateUTF8(desc,2000)
 		}
 		authors := []string{}
 		switch v := it.Creator.(type) {
@@ -1397,7 +1397,7 @@ func (a *XAPIAdapter) Search(ctx context.Context, req domain.SearchRequest) ([]d
 		}
 		tShort := it.Text
 		if len(tShort) > 140 {
-			tShort = tShort[:140]
+			tShort = truncateUTF8(tShort,140)
 		}
 		out = append(out, domain.SearchResult{
 			ID: uuid.NewString(), SourceID: "x", AdapterID: "x_api", Channel: domain.ChannelAPI,
@@ -1527,7 +1527,7 @@ func parseFeedEntries(xmlText, feedURL string) []domain.SearchResult {
 			title := strings.Join(strings.Fields(htmlTagRe.ReplaceAllString(html.UnescapeString(it.Title), " ")), " ")
 			desc := strings.Join(strings.Fields(htmlTagRe.ReplaceAllString(html.UnescapeString(it.Description), " ")), " ")
 			if len(desc) > 2000 {
-				desc = desc[:2000]
+				desc = truncateUTF8(desc,2000)
 			}
 			if title == "" || (!strings.HasPrefix(it.Link, "http://") && !strings.HasPrefix(it.Link, "https://")) {
 				continue
@@ -1577,4 +1577,10 @@ func parseFeedEntries(xmlText, feedURL string) []domain.SearchResult {
 		}
 	}
 	return out
+}
+
+func truncateUTF8(value string,n int)string{
+    if len(value)<=n{return value}
+    for n>0 && value[n]&0xc0==0x80{n--}
+    return value[:n]
 }

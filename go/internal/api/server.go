@@ -299,7 +299,7 @@ func (s *Server) handleGetEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetResult(w http.ResponseWriter, r *http.Request) {
 	rid := r.PathValue("research_id")
 	limit := parseIntQuery(r, "limit", 100)
-	task, err := s.rt.Repository.Get(r.Context(), rid)
+	result, err := s.rt.ResearchResult(r.Context(), rid, limit)
 	if errors.Is(err, storage.ErrResearchNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "research task not found"})
 		return
@@ -308,69 +308,7 @@ func (s *Server) handleGetResult(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"detail": err.Error()})
 		return
 	}
-	evs, _ := s.rt.Repository.Events(r.Context(), rid)
-	var mergedPayload map[string]any
-	for i := len(evs) - 1; i >= 0; i-- {
-		if evs[i].EventType == "RESULTS_MERGED" {
-			mergedPayload = evs[i].Payload
-			break
-		}
-	}
-	records, _ := s.rt.Repository.ResultRecords(r.Context(), rid, limit)
-	evDocs, _ := s.rt.Documents.EvidenceForResearch(r.Context(), rid)
-	results := make([]map[string]any, 0, len(records))
-	for _, rec := range records {
-		resID, _ := rec["result_id"].(string)
-		doc := evDocs[resID]
-		cl := 0
-		if doc != nil {
-			cl, _ = doc["content_length"].(int)
-		}
-		var assess any
-		if s.rt.Rust != nil {
-			sid, _ := rec["source_id"].(string)
-			rt, _ := rec["result_type"].(string)
-			u, _ := rec["url"].(string)
-			if a, err := s.rt.Rust.EvaluateEvidence(r.Context(), domain.EvidenceItem{
-				SourceID: sid, ResultType: rt, URL: u, ContentLength: cl,
-			}); err == nil {
-				assess = a
-			}
-		}
-		item := map[string]any{}
-		for k, v := range rec {
-			item[k] = v
-		}
-		item["document"] = doc
-		item["evidence_assessment"] = assess
-		results = append(results, item)
-	}
-	var quality any
-	retFail := any([]any{})
-	acqFail := any([]any{})
-	if mergedPayload != nil {
-		quality = map[string]any{
-			"gate_passed": mergedPayload["quality_gate_passed"],
-			"issues":      mergedPayload["quality_issues"],
-		}
-		if rf := mergedPayload["source_failure_breakdown"]; rf != nil {
-			retFail = rf
-		}
-		if af := mergedPayload["acquisition_failure_details"]; af != nil {
-			acqFail = af
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"research_id":          rid,
-		"status":               string(task.Status),
-		"summary":              s.rt.Repository.SearchSummary(r.Context(), rid),
-		"query_progress":       s.rt.Repository.QueryProgress(r.Context(), rid),
-		"coverage_matrix":      s.rt.Repository.CoverageMatrix(r.Context(), rid),
-		"quality":              quality,
-		"retrieval_failures":   retFail,
-		"acquisition_failures": acqFail,
-		"results":              results,
-	})
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) transition(w http.ResponseWriter, r *http.Request, target domain.ResearchStatus) {

@@ -44,10 +44,15 @@ func (s *LocalObjectStore) PutText(_ context.Context, key, content, _ string) (s
 	if err != nil || strings.HasPrefix(rel, "..") {
 		return "", fmt.Errorf("object key escapes store root: %s", key)
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	root, err := os.OpenRoot(s.root)
+	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+	defer root.Close()
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return "", err
+	}
+	if err := root.WriteFile(rel, []byte(content), 0o644); err != nil {
 		return "", err
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(target)}

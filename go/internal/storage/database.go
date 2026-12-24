@@ -47,11 +47,6 @@ func Open(databaseURL string) (*Database, error) {
 			pathPart = raw[idx+3:]
 		}
 		pathPart = strings.TrimPrefix(pathPart, "/")
-		if len(pathPart) >= 2 && pathPart[1] == ':' {
-			// Windows drive path C:/...
-		} else if !strings.HasPrefix(raw, "sqlite:///:memory:") && !strings.HasPrefix(raw, "sqlite://") {
-			pathPart = "/" + pathPart
-		}
 		if q := strings.Index(pathPart, "?"); q >= 0 {
 			pathPart = pathPart[:q]
 		}
@@ -297,6 +292,16 @@ func (d *Database) CreateSchema(ctx context.Context) error {
 			tokenize='unicode61'
 		)`)
 		if err == nil {
+			// Existing Python databases may contain chunks predating the FTS table.
+			_, err = d.DB.ExecContext(ctx, `INSERT INTO document_chunks_fts
+                (chunk_id, version_id, document_id, url, ordinal, start_offset, end_offset, content)
+                SELECT c.id, c.version_id, d.id, d.canonical_url, c.ordinal, c.start_offset, c.end_offset, c.text
+                FROM document_chunks c JOIN document_versions v ON v.id=c.version_id
+                JOIN documents d ON d.id=v.document_id
+                WHERE c.id NOT IN (SELECT chunk_id FROM document_chunks_fts WHERE chunk_id IS NOT NULL)`)
+			if err != nil {
+				return fmt.Errorf("backfill chunk index: %w", err)
+			}
 			d.ftsOK = true
 		}
 	}
@@ -304,7 +309,7 @@ func (d *Database) CreateSchema(ctx context.Context) error {
 }
 
 func formatTime(t time.Time) string {
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format("2006-01-02 15:04:05.000000")
 }
 
 func parseTime(raw string) time.Time {

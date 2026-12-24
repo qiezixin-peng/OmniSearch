@@ -26,7 +26,6 @@ const DedicatedSelector = "OmniSearch-Egress"
 var (
 	healthyPrefixRe  = regexp.MustCompile(`^\[HEALTHY:([^\]]+)\]\s*`)
 	blockedLabels    = []string{"官网", "流量", "剩余", "到期", "重置", "套餐"}
-	conflictingKeys  = []string{"port", "socks-port", "redir-port", "tproxy-port", "external-controller-pipe", "external-controller-unix", "external-controller-tls", "listeners"}
 	metaProxyTypeSet = map[string]bool{
 		"selector": true, "select": true, "urltest": true, "url-test": true,
 		"fallback": true, "loadbalance": true, "load-balance": true,
@@ -242,26 +241,19 @@ func (m *StickyProxyManager) buildSanitizedConfig() (string, []string, error) {
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return "", nil, fmt.Errorf("parse clash yaml: %w", err)
 	}
-	for _, k := range conflictingKeys {
-		delete(cfg, k)
-	}
+	// Only carry inline nodes over. Never inherit listeners, TUN, provider
+	// downloads, controller secrets or filesystem paths from the desktop config.
+	cfg = map[string]any{"proxies": cfg["proxies"], "secret": "", "tun": map[string]any{"enable": false}}
 	cfg["mixed-port"] = m.proxyPort
 	cfg["external-controller"] = fmt.Sprintf("127.0.0.1:%d", m.controllerPort)
 	cfg["allow-lan"] = false
 	cfg["bind-address"] = "127.0.0.1"
 	cfg["mode"] = "rule"
-	if dnsMap, ok := cfg["dns"].(map[string]any); ok {
-		dnsMap["enhanced-mode"] = "redir-host"
-		dnsMap["nameserver"] = []string{"223.5.5.5", "119.29.29.29"}
-	} else {
-		cfg["dns"] = map[string]any{
-			"enable":        true,
-			"enhanced-mode": "redir-host",
-			"nameserver":    []string{"223.5.5.5", "119.29.29.29"},
-		}
-	}
-
+	cfg["dns"] = map[string]any{"enable": true, "enhanced-mode": "redir-host", "nameserver": []string{"223.5.5.5", "119.29.29.29"}}
 	routes := SanitizeProxies(cfg)
+	if len(routes) == 1 && routes[0] == "DIRECT" {
+		return "", nil, fmt.Errorf("no eligible inline proxy nodes")
+	}
 	cfg["proxy-groups"] = []map[string]any{
 		{
 			"name":    DedicatedSelector,
@@ -269,7 +261,7 @@ func (m *StickyProxyManager) buildSanitizedConfig() (string, []string, error) {
 			"proxies": routes,
 		},
 	}
-	cfg["rules"] = []string{"MATCH," + DedicatedSelector}
+	cfg["rules"] = []string{"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve", "MATCH," + DedicatedSelector}
 
 	outDir := filepath.Join(m.runtimeDir, "sticky-proxy")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -289,7 +281,7 @@ func (m *StickyProxyManager) buildSanitizedConfig() (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if err := os.WriteFile(outPath, outBytes, 0o644); err != nil {
+	if err := os.WriteFile(outPath, outBytes, 0o600); err != nil {
 		return "", nil, err
 	}
 	return outPath, routes, nil

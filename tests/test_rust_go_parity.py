@@ -18,20 +18,28 @@ from omnisearch.config import Settings
 from omnisearch.fetchers.models import FetchedDocument, FetchRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DAEMON_BIN = REPO_ROOT / "bin" / "omnisearchd.exe"
-CLI_BIN = REPO_ROOT / "bin" / "omnisearch.exe"
-RUST_CORE_BIN = REPO_ROOT / "bin" / "omnisearch-core.exe"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _build_binaries(tmp_path_factory: pytest.TempPathFactory) -> None:
+    global DAEMON_BIN, CLI_BIN, RUST_CORE_BIN
+    output = tmp_path_factory.mktemp("parity-bin")
+    suffix = ".exe" if os.name == "nt" else ""
+    DAEMON_BIN = output / ("omnisearchd" + suffix)
+    CLI_BIN = output / ("omnisearch" + suffix)
+    crate = REPO_ROOT / "rust" / "omnisearch-core"
+    subprocess.run(["cargo", "build", "--locked"], cwd=crate, check=True)
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    RUST_CORE_BIN = crate / target / "debug" / ("omnisearch-core" + suffix)
+    for binary in (DAEMON_BIN, CLI_BIN):
+        subprocess.run(["go", "build", "-o", str(binary), "./cmd/" + binary.stem],
+                       cwd=REPO_ROOT / "go", check=True)
 
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-def _require_binaries() -> None:
-    if not DAEMON_BIN.is_file() or not CLI_BIN.is_file() or not RUST_CORE_BIN.is_file():
-        pytest.skip("Rust/Go release binaries not built yet")
 
 
 def _base_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
@@ -76,9 +84,22 @@ def _stdio_exchange(proc: subprocess.Popen[str], payload: dict[str, Any]) -> dic
 
 
 def test_mcp_stdio_full_and_lite_parity(tmp_path: Path) -> None:
-    _require_binaries()
     env = _base_env(tmp_path)
 
+    from omnisearch.storage.database import Database
+    import sqlite3
+
+    # Build the pre-migration schema with the actual Python ORM.
+    db = Database(env["OMNISEARCH_DATABASE_URL"])
+    db.create_schema()
+    db.engine.dispose()
+    with sqlite3.connect(tmp_path / "parity.db") as conn:
+        conn.execute(
+            "INSERT INTO worker_jobs (id, job_type, payload, status, idempotency_key, "
+            "fencing_token, attempts, created_at, updated_at) VALUES "
+            "('probe','research','{}','queued','probe',0,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )
+    conn.close()
     full = subprocess.Popen(
         [str(DAEMON_BIN), "mcp", "--transport", "stdio", "--profile", "full"],
         stdin=subprocess.PIPE,
@@ -113,6 +134,48 @@ def test_mcp_stdio_full_and_lite_parity(tmp_path: Path) -> None:
         )
         parsed_cat = json.loads(cat["result"]["contents"][0]["text"])
         assert len(parsed_cat) >= 20
+
+        def call(name, arguments):
+            response = _stdio_exchange(full, {
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            })["result"]
+            assert not response["isError"], response
+            return response["structuredContent"]
+
+        with sqlite3.connect(tmp_path / "parity.db") as conn:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                status = conn.execute("SELECT status FROM worker_jobs WHERE id='probe'").fetchone()[0]
+                if status == "completed":
+                    break
+                time.sleep(0.1)
+            assert status == "completed"
+        conn.close()
+
+        records = [{"source_id": "crossref", "discovery_path": path,
+                    "title": "Test", "url": f"https://example.org/{index}",
+                    "external_identifiers": {"doi": "10.1000/test"},
+                    "snippet": "中文", "query": path, "language": "zh"}
+                   for index, path in enumerate(["agent_builtin", "omnisearch"])]
+        merged = call("merge_search_results", {"results": records})
+        assert merged["unique_count"] == merged["duplicates_removed"] == 1
+        assert merged["results"][0]["queries"] == ["agent_builtin", "omnisearch"]
+        assert merged["results"][0]["primary"]["snippet"] == "中文"
+        plan = call("research_start", {
+            "question": "Research compatibility",
+            "sub_questions": [{"key": "a", "objective": "Check planned sources"}],
+            "queries": [{"sub_question_key": "a", "query": "sample", "language": "en",
+                         "sources": ["github", "duckduckgo"]}],
+        })
+        assert plan["planning_mode"] == "agent_supplied" and plan["job_id"]
+        assert plan["channel_sources"] == {"api": ["github"], "browser": ["duckduckgo"]}
+        rid = {"research_id": plan["research_id"]}
+        state = call("research_status", rid)
+        assert state["task"]["sub_questions"][0]["objective"] == "Check planned sources"
+        assert "events" in state and "coverage_matrix" in state
+        assert "quality" in call("research_get_result", rid)
+        assert "evidence" in call("get_evidence", rid)
     finally:
         full.terminate()
         full.wait(timeout=5)
@@ -263,7 +326,6 @@ def test_mcp_stdio_full_and_lite_parity(tmp_path: Path) -> None:
 
 
 def test_rest_api_mcp_http_and_cli_sources_parity(tmp_path: Path) -> None:
-    _require_binaries()
     api_port = _free_port()
     mcp_port = _free_port()
     api_key = "parity-secret-key"
@@ -401,7 +463,6 @@ class _StubPatchrightFetcher:
 
 
 def test_go_daemon_to_python_sidecar_fts5_and_extract(tmp_path: Path) -> None:
-    _require_binaries()
     sidecar_port = _free_port()
     api_port = _free_port()
     mcp_port = _free_port()

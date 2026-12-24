@@ -590,6 +590,10 @@ def create_sidecar_app(
             state.in_flight_requests = max(0, state.in_flight_requests - 1)
             state.last_completed_at = state.clock()
 
+    @app.get("/v1/ready")
+    def ready() -> dict[str, bool]:
+        return {"ready": True}
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -31,6 +32,7 @@ type StealthSidecarClient struct {
 	idleSeconds int
 	job         *jobobject.Job
 	cmd         *exec.Cmd
+	done        chan struct{}
 	client      *http.Client
 }
 
@@ -82,8 +84,16 @@ func (s *StealthSidecarClient) ensureRunning(ctx context.Context) (string, error
 		return s.baseURL, nil
 	}
 	targetURL := fmt.Sprintf("http://127.0.0.1:%d", s.port)
-	if s.cmd != nil && s.cmd.Process != nil && s.pingHealth(ctx, targetURL) {
-		return targetURL, nil
+	if s.cmd != nil {
+		select {
+		case <-s.done:
+			s.cmd = nil
+		default:
+			if s.pingHealth(ctx, targetURL) {
+				return targetURL, nil
+			}
+			return "", errors.New("sidecar is running but unavailable")
+		}
 	}
 	if s.pythonExe == "" {
 		return "", errors.New("stealth sidecar Python interpreter not configured")
@@ -113,27 +123,36 @@ func (s *StealthSidecarClient) ensureRunning(ctx context.Context) (string, error
 		_ = s.job.AssignCmd(cmd)
 	}
 	s.cmd = cmd
+	done := make(chan struct{})
+	s.done = done
+	go func() { _ = cmd.Wait(); close(done) }()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if s.pingHealth(ctx, targetURL) {
 			return targetURL, nil
 		}
 		select {
+		case <-done:
+			s.cmd = nil
+			return "", errors.New("sidecar exited during startup")
 		case <-ctx.Done():
+			_ = cmd.Process.Kill()
 			return "", ctx.Err()
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+	_ = cmd.Process.Kill()
 	return "", errors.New("stealth sidecar failed to become healthy within 20s")
 }
 
 func (s *StealthSidecarClient) pingHealth(ctx context.Context, baseURL string) bool {
 	pCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, baseURL+"/health", nil)
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, baseURL+"/v1/ready", nil)
 	if err != nil {
 		return false
 	}
+	req.Header.Set("X-OmniSearch-Sidecar-Token", s.token)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return false
@@ -275,7 +294,7 @@ func (s *StealthSidecarClient) CloseInteract(ctx context.Context, sessionID stri
 	if base == "" {
 		base = fmt.Sprintf("http://127.0.0.1:%d", s.port)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/interact/"+sessionID, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/interact/"+url.PathEscape(sessionID), nil)
 	if err != nil {
 		return false, err
 	}
@@ -297,7 +316,7 @@ func (s *StealthSidecarClient) Close() error {
 	defer s.mu.Unlock()
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
-		_, _ = s.cmd.Process.Wait()
+		<-s.done
 		s.cmd = nil
 	}
 	return nil

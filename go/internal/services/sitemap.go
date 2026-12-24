@@ -22,12 +22,12 @@ type SiteMapRequest struct {
 }
 
 type SiteMapReport struct {
-	SeedURL          string           `json:"seed_url"`
-	TotalDiscovered  int              `json:"total_discovered"`
-	URLs             []string         `json:"urls"`
-	Sources          map[string]int   `json:"sources"`
-	Errors           []string         `json:"errors"`
-	Ranked           []map[string]any `json:"ranked,omitempty"`
+	SeedURL         string           `json:"seed_url"`
+	TotalDiscovered int              `json:"total_discovered"`
+	URLs            []string         `json:"urls"`
+	Sources         map[string]int   `json:"sources"`
+	Errors          []string         `json:"errors"`
+	Ranked          []map[string]any `json:"ranked,omitempty"`
 }
 
 type SiteMapper struct {
@@ -43,6 +43,11 @@ func NewSiteMapper(safeHTTP *fetchers.SafeHTTPFetcher, firecrawl *fetchers.Firec
 func (m *SiteMapper) Map(ctx context.Context, req SiteMapRequest) (SiteMapReport, error) {
 	if err := security.ValidatePublicURL(ctx, req.SeedURL); err != nil {
 		return SiteMapReport{}, err
+	}
+	if req.RespectRobotsTxt == nil || *req.RespectRobotsTxt {
+		if err := checkRobots(ctx, m.safeHTTP, req.SeedURL); err != nil {
+			return SiteMapReport{}, err
+		}
 	}
 	maxURLs := req.MaxURLs
 	if maxURLs <= 0 {
@@ -85,7 +90,7 @@ func (m *SiteMapper) Map(ctx context.Context, req SiteMapRequest) (SiteMapReport
 		if rb, err := m.safeHTTP.Fetch(ctx, fetchers.FetchRequest{URL: origin + "/robots.txt", Mode: fetchers.ModeHTTP, TimeoutMS: 6000, MaxBytes: 1024 * 1024}); err == nil && rb.StatusCode == 200 {
 			for _, line := range strings.Split(rb.RawHTML, "\n") {
 				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "sitemap:") {
-					sm := strings.TrimSpace(line[len("sitemap:"):])
+					sm := strings.TrimSpace(strings.TrimSpace(line)[len("sitemap:"):])
 					if strings.HasPrefix(sm, "http") {
 						queue = append(queue, sm)
 					}

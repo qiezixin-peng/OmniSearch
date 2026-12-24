@@ -355,11 +355,15 @@ func (r *ResearchRepository) ApplyPlan(ctx context.Context, researchID, origLang
 		); err != nil {
 			return err
 		}
+	}
+	for _, sq := range subQuestions {
 		for _, dep := range sq.DependsOn {
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				fmt.Sprintf("INSERT INTO question_dependencies (sub_question_id, depends_on_id) VALUES (%s,%s)", r.db.ph(1), r.db.ph(2)),
 				sq.ID, dep,
-			)
+			); err != nil {
+				return err
+			}
 		}
 	}
 	for _, q := range queries {

@@ -307,7 +307,7 @@ fn fragment_text(value: &str) -> String {
 
 fn parse_google_patents(source: &str) -> Vec<Value> {
     let mut json_source = source.trim_start().to_string();
-    let preview_len = json_source.len().min(200);
+    let preview_len = json_source.floor_char_boundary(200);
     if !json_source.starts_with('{') && !json_source[..preview_len].contains("application/json") {
         let doc = Html::parse_document(source);
         let extracted = doc
@@ -757,4 +757,10 @@ pub fn rpc_extract_google_redirect(params: &Value) -> Result<Value, RpcError> {
         .unwrap_or(true);
     let (url, delay_seconds) = extract_google_redirect(body, base_url, allow_internal_hop);
     Ok(json!({ "url": url, "delay_seconds": delay_seconds }))
+}
+
+#[test]
+fn patents_preview_handles_multibyte_boundary() {
+    let html = format!("<html>{}</html>", "中".repeat(100));
+    assert!(parse_google_patents(&html).is_empty());
 }

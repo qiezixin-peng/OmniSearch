@@ -99,6 +99,11 @@ func (s *DocumentAcquisitionService) Fetch(ctx context.Context, cmd AcquisitionR
 	if err := security.ValidatePublicURL(ctx, cmd.URL); err != nil {
 		return domain.AcquiredDocument{}, err
 	}
+	if cmd.RespectRobotsTxt {
+		if err := checkRobots(ctx, s.safeHTTP, cmd.URL); err != nil {
+			return domain.AcquiredDocument{}, err
+		}
+	}
 	if cmd.MaxBytes <= 0 {
 		cmd.MaxBytes = 30 * 1024 * 1024
 	}

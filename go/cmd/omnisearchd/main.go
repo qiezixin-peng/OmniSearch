@@ -123,6 +123,7 @@ func main() {
 			os.Exit(1)
 		}
 		defer rt.Close()
+		rt.StartWorker(ctx)
 		srv := mcp.NewServer(rt, settings.MCPProfile)
 		if *transport == "stdio" {
 			if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {

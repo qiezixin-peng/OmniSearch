@@ -56,6 +56,18 @@ func TestSQLiteSchemaFTS5AndQueue(t *testing.T) {
 	if err != nil || !st2.ReusedVersion || st2.VersionID != st1.VersionID {
 		t.Fatalf("expected reused version, got %+v err=%v", st2, err)
 	}
+	if _, err := db.DB.Exec("DROP TABLE document_chunks_fts"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := db.CreateSchema(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := db.DB.QueryRow("SELECT count(*) FROM document_chunks_fts").Scan(&count); err != nil || count != 1 {
+			t.Fatalf("backfill count=%d err=%v", count, err)
+		}
+	}
 	hits, err := docRepo.SearchChunks(ctx, "orchestrator", "", 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("expected 1 chunk hit, got %d err=%v", len(hits), err)

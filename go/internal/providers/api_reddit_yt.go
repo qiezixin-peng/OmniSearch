@@ -107,7 +107,7 @@ func (a *RedditOAuthAdapter) Search(ctx context.Context, req domain.SearchReques
 		}
 		snip := d.SelfText
 		if len(snip) > 1000 {
-			snip = snip[:1000]
+			snip = truncateUTF8(snip,1000)
 		}
 		var pub *time.Time
 		if d.CreatedUTC > 0 {

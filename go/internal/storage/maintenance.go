@@ -39,9 +39,9 @@ func (m *RuntimeMaintenanceService) RunOnce(ctx context.Context, activeProfileDi
 	prunedAttempts := m.pruneProviderAttempts(ctx, 30*24*time.Hour)
 	staleProfiles := m.cleanupStaleChromeProfiles(72*time.Hour, activeProfileDirs)
 	return map[string]int{
-		"orphan_drafts_removed":   orphanDrafts,
+		"orphan_drafts_removed":    orphanDrafts,
 		"provider_attempts_pruned": prunedAttempts,
-		"chrome_profiles_removed": staleProfiles,
+		"chrome_profiles_removed":  staleProfiles,
 	}
 }
 
@@ -144,11 +144,30 @@ func (m *RuntimeMaintenanceService) cleanupStaleChromeProfiles(age time.Duration
 			if err != nil {
 				continue
 			}
-			list = append(list, item{path: p, mtime: info.ModTime()})
+			latest := info.ModTime()
+			err = filepath.WalkDir(p, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if isReparsePoint(path) {
+					return os.ErrPermission
+				}
+				fi, err := entry.Info()
+				if err != nil {
+					return err
+				}
+				if fi.ModTime().After(latest) {
+					latest = fi.ModTime()
+				}
+				return nil
+			})
+			if err == nil {
+				list = append(list, item{path: p, mtime: latest})
+			}
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].mtime.After(list[j].mtime) })
 		for idx, it := range list {
-			if idx >= cap || it.mtime.Before(cutoff) {
+			if it.mtime.Before(cutoff) || (idx >= cap && it.mtime.Before(time.Now().Add(-24*time.Hour))) {
 				if !isReparsePoint(it.path) && os.RemoveAll(it.path) == nil {
 					removed++
 				}

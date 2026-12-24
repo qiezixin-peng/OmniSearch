@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"fmt"
+"path/filepath"
 	"sync"
 	"time"
 
@@ -435,7 +436,7 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		settings.SearchAPITimeoutSeconds, settings.SearchBrowserTimeoutSeconds,
 		settings.SearchCacheTTLSeconds, settings.SearchCacheMaxEntries, settings.BrowserGlobalConcurrency,
 	)
-	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, firecrawl, rustClient, settings.ChromeUserDataDir, settings.EgoFallbackEnabled)
+	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, firecrawl, rustClient, filepath.Join(settings.ChromeUserDataDir,"acquisition"), settings.EgoFallbackEnabled)
 	mapper := NewSiteMapper(safeHTTP, firecrawl, rustClient)
 	crawler := NewSiteCrawler(acqSvc, docs)
 	extractor := NewStructuredExtractionService(acqSvc, docs, rustClient, NewModelGateway(settings.ModelBaseURL, settings.ModelName, settings.ModelAPIKey))
