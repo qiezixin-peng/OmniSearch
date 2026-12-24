@@ -45,6 +45,10 @@ func (r *Runtime) StartWorker(parent context.Context) {
 
 func (r *Runtime) runJob(ctx context.Context, lease *storage.JobLease) error {
 	rid, _ := lease.Payload["research_id"].(string)
+	// Legacy queue probes have an empty JSON object and require no research work.
+	if lease.Payload != nil && len(lease.Payload) == 0 {
+		return r.Jobs.Complete(ctx, lease)
+	}
 	if rid == "" {
 		return r.Jobs.Fail(ctx, lease, "missing research_id", false)
 	}
