@@ -1,0 +1,561 @@
+package services
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/url"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+	"golang.org/x/time/rate"
+
+	"omnisearch/internal/domain"
+	"omnisearch/internal/providers"
+	"omnisearch/internal/rustcore"
+	"omnisearch/internal/storage"
+)
+
+type sourceState struct {
+	mu                  sync.Mutex
+	consecutiveFailures int
+	openUntil           time.Time
+	lastFailureCode     string
+	lastError           string
+	lastSuccessAt       *time.Time
+	lastFailureAt       *time.Time
+}
+
+type cacheEntry struct {
+	expiresAt time.Time
+	records   []domain.SearchResult
+	failure   *domain.SourceFailure
+}
+
+type searchOutcome struct {
+	records []domain.SearchResult
+	failure *domain.SourceFailure
+}
+
+type MultiSourceSearchService struct {
+	adapters            map[string]providers.ProviderAdapter
+	states              map[string]*sourceState
+	limiters            map[string]*rate.Limiter
+	sems                map[string]chan struct{}
+	browserSem          chan struct{}
+	apiTimeout          time.Duration
+	browserTimeout      time.Duration
+	cacheTTL            time.Duration
+	cacheMaxEntries     int
+	rust                *rustcore.Client
+	telemetry           *storage.ProviderTelemetryRepository
+	staleFallbackLoader func(ctx context.Context, sourceID string, cmd domain.QuickSearchCommand) ([]domain.SearchResult, error)
+
+	cacheMu sync.Mutex
+	cache   map[string]cacheEntry
+	flight  singleflight.Group
+}
+
+func NewMultiSourceSearchService(
+	adapters []providers.ProviderAdapter,
+	rust *rustcore.Client,
+	telemetry *storage.ProviderTelemetryRepository,
+	staleLoader func(context.Context, string, domain.QuickSearchCommand) ([]domain.SearchResult, error),
+	apiTimeoutSec, browserTimeoutSec, cacheTTLSec float64,
+	cacheMaxEntries, browserMaxConcurrency int,
+) *MultiSourceSearchService {
+	if browserMaxConcurrency < 1 {
+		browserMaxConcurrency = 2
+	}
+	if cacheMaxEntries < 1 {
+		cacheMaxEntries = 2048
+	}
+	s := &MultiSourceSearchService{
+		adapters:            map[string]providers.ProviderAdapter{},
+		states:              map[string]*sourceState{},
+		limiters:            map[string]*rate.Limiter{},
+		sems:                map[string]chan struct{}{},
+		browserSem:          make(chan struct{}, browserMaxConcurrency),
+		apiTimeout:          time.Duration(apiTimeoutSec * float64(time.Second)),
+		browserTimeout:      time.Duration(browserTimeoutSec * float64(time.Second)),
+		cacheTTL:            time.Duration(cacheTTLSec * float64(time.Second)),
+		cacheMaxEntries:     cacheMaxEntries,
+		rust:                rust,
+		telemetry:           telemetry,
+		staleFallbackLoader: staleLoader,
+		cache:               map[string]cacheEntry{},
+	}
+	if s.apiTimeout <= 0 {
+		s.apiTimeout = 20 * time.Second
+	}
+	if s.browserTimeout <= 0 {
+		s.browserTimeout = 35 * time.Second
+	}
+	for _, a := range adapters {
+		caps := a.Capabilities()
+		sid := caps.SourceID
+		s.adapters[sid] = a
+		s.states[sid] = &sourceState{}
+		conc := caps.MaxConcurrency
+		if conc < 1 {
+			conc = 1
+		}
+		s.sems[sid] = make(chan struct{}, conc)
+		if iv := a.MinInterval(); iv > 0 {
+			s.limiters[sid] = rate.NewLimiter(rate.Every(iv), 1)
+		}
+	}
+	return s
+}
+
+func (s *MultiSourceSearchService) ConfiguredSources() []string {
+	out := make([]string, 0, len(s.adapters))
+	for sid, a := range s.adapters {
+		if a.Configured() {
+			out = append(out, sid)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *MultiSourceSearchService) ConfiguredSourceChannels() map[string]domain.Channel {
+	out := map[string]domain.Channel{}
+	for sid, a := range s.adapters {
+		if a.Configured() {
+			out[sid] = a.Capabilities().Channel
+		}
+	}
+	return out
+}
+
+func (s *MultiSourceSearchService) Health(ctx context.Context) []domain.SourceHealth {
+	ids := make([]string, 0, len(s.adapters))
+	for sid := range s.adapters {
+		ids = append(ids, sid)
+	}
+	sort.Strings(ids)
+	out := make([]domain.SourceHealth, 0, len(ids))
+	now := time.Now()
+	for _, sid := range ids {
+		a := s.adapters[sid]
+		caps := a.Capabilities()
+		st := s.states[sid]
+		st.mu.Lock()
+		circuitOpen := st.openUntil.After(now)
+		consec := st.consecutiveFailures
+		lfc := domain.StrPtr(st.lastFailureCode)
+		lerr := domain.StrPtr(st.lastError)
+		lsa := st.lastSuccessAt
+		lfa := st.lastFailureAt
+		st.mu.Unlock()
+		conf := a.Configured()
+		healthy := conf && !circuitOpen
+		status := "ready"
+		if !conf {
+			status = "not_configured"
+		} else if circuitOpen {
+			status = "circuit_open"
+		} else if !a.Healthcheck(ctx) {
+			healthy = false
+			status = "degraded"
+		}
+		out = append(out, domain.SourceHealth{
+			SourceID:            sid,
+			AdapterID:           caps.AdapterID,
+			Configured:          conf,
+			Healthy:             healthy,
+			Status:              status,
+			CircuitOpen:         circuitOpen,
+			ConsecutiveFailures: consec,
+			LastFailureCode:     lfc,
+			LastError:           lerr,
+			LastSuccessAt:       lsa,
+			LastFailureAt:       lfa,
+		})
+	}
+	return out
+}
+
+func (s *MultiSourceSearchService) SelectDefaultSources(ctx context.Context, query, domainFilter string) []string {
+	configured := s.ConfiguredSources()
+	if s.rust != nil {
+		if chosen, err := s.rust.SelectDefaultSources(ctx, query, configured, domainFilter); err == nil && len(chosen) > 0 {
+			return chosen
+		}
+	}
+	return fallbackSelectDefaultSources(query, configured)
+}
+
+func fallbackSelectDefaultSources(query string, configured []string) []string {
+	set := map[string]bool{}
+	for _, c := range configured {
+		set[c] = true
+	}
+	cand := []string{"google", "duckduckgo", "github", "openalex", "crossref", "arxiv"}
+	q := strings.ToLower(query)
+	if !strings.Contains(q, "github") && !strings.Contains(q, "code") && !strings.Contains(q, "开源") && !strings.Contains(q, "python") && !strings.Contains(q, "rust") && !strings.Contains(q, "go") {
+		cand = []string{"google", "duckduckgo", "wikipedia"}
+	}
+	out := []string{}
+	for _, id := range cand {
+		if set[id] {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return configured
+	}
+	return out
+}
+
+func (s *MultiSourceSearchService) Search(ctx context.Context, cmd domain.QuickSearchCommand) domain.QuickSearchResponse {
+	if cmd.MaxResultsPerSource <= 0 {
+		cmd.MaxResultsPerSource = 10
+	}
+	if cmd.MaxResultsPerSource > 100 {
+		cmd.MaxResultsPerSource = 100
+	}
+	sources := providers.NormalizeSourceIDs(cmd.Sources)
+	if len(sources) == 0 {
+		sources = s.SelectDefaultSources(ctx, cmd.Query, cmd.Domain)
+	}
+	var targetHosts []string
+	if s.rust != nil {
+		if h, err := s.rust.ExtractSiteHosts(ctx, cmd.Query, cmd.Domain); err == nil {
+			targetHosts = h
+		}
+	}
+	if len(targetHosts) > 0 {
+		eligible := []string{}
+		for _, sid := range sources {
+			a, ok := s.adapters[sid]
+			if !ok || a.Capabilities().SupportsDomainFilter {
+				eligible = append(eligible, sid)
+				continue
+			}
+			native := providers.NativeSourceHosts[sid]
+			matched := false
+			for _, h := range targetHosts {
+				for _, nh := range native {
+					if h == nh || strings.HasSuffix(h, "."+nh) {
+						matched = true
+					}
+				}
+			}
+			if matched {
+				eligible = append(eligible, sid)
+			}
+		}
+		if len(eligible) > 0 {
+			sources = eligible
+		}
+	}
+
+	outcomes := make([]searchOutcome, len(sources))
+	var wg sync.WaitGroup
+	for i, sid := range sources {
+		wg.Add(1)
+		go func(idx int, sourceID string) {
+			defer wg.Done()
+			outcomes[idx] = s.searchOne(ctx, sourceID, cmd)
+		}(i, sid)
+	}
+	wg.Wait()
+
+	all := []domain.SearchResult{}
+	failures := []domain.SourceFailure{}
+	for _, oc := range outcomes {
+		all = append(all, oc.records...)
+		if oc.failure != nil {
+			failures = append(failures, *oc.failure)
+		}
+	}
+	return domain.QuickSearchResponse{
+		Query:    cmd.Query,
+		Results:  s.MergeRecords(ctx, all),
+		Failures: failures,
+	}
+}
+
+func (s *MultiSourceSearchService) searchOne(ctx context.Context, sourceID string, cmd domain.QuickSearchCommand) searchOutcome {
+	a, ok := s.adapters[sourceID]
+	if !ok {
+		s.recordAttempt(ctx, sourceID, "unknown", "unknown", "failure", cmd, "NOT_AVAILABLE", "source has no configured runtime adapter", false, 0, 0)
+		return searchOutcome{failure: &domain.SourceFailure{
+			SourceID: sourceID, AdapterID: "unknown", Code: "NOT_AVAILABLE", Message: "source has no configured runtime adapter",
+		}}
+	}
+	key := fmt.Sprintf("%s|%s|%s|%d|%s", sourceID, strings.Join(strings.Fields(strings.ToLower(cmd.Query)), " "), strings.ToLower(cmd.Language), cmd.MaxResultsPerSource, strings.ToLower(cmd.Domain))
+	if s.cacheTTL > 0 {
+		s.cacheMu.Lock()
+		if entry, exists := s.cache[key]; exists {
+			if entry.expiresAt.After(time.Now()) {
+				s.cacheMu.Unlock()
+				return searchOutcome{records: entry.records, failure: entry.failure}
+			}
+			delete(s.cache, key)
+		}
+		s.cacheMu.Unlock()
+	}
+
+	val, _, _ := s.flight.Do(key, func() (any, error) {
+		return s.searchUncached(ctx, sourceID, cmd, a), nil
+	})
+	oc := val.(searchOutcome)
+	if (oc.failure == nil || len(oc.records) > 0) && s.cacheTTL > 0 {
+		s.cacheMu.Lock()
+		now := time.Now()
+		if len(s.cache) >= s.cacheMaxEntries {
+			for k, v := range s.cache {
+				if !v.expiresAt.After(now) {
+					delete(s.cache, k)
+				}
+			}
+			for len(s.cache) >= s.cacheMaxEntries {
+				for k := range s.cache {
+					delete(s.cache, k)
+					break
+				}
+			}
+		}
+		s.cache[key] = cacheEntry{
+			expiresAt: now.Add(s.cacheTTL),
+			records:   oc.records,
+			failure:   oc.failure,
+		}
+		s.cacheMu.Unlock()
+	}
+	return oc
+}
+
+func (s *MultiSourceSearchService) searchUncached(ctx context.Context, sourceID string, cmd domain.QuickSearchCommand, a providers.ProviderAdapter) searchOutcome {
+	caps := a.Capabilities()
+	if caps.Channel == domain.ChannelBrowser {
+		select {
+		case s.browserSem <- struct{}{}:
+			defer func() { <-s.browserSem }()
+		case <-ctx.Done():
+			return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "CANCELLED", Message: ctx.Err().Error(), Retryable: true}}
+		}
+	}
+	st := s.states[sourceID]
+	st.mu.Lock()
+	if st.openUntil.After(time.Now()) {
+		st.mu.Unlock()
+		msg := "source is temporarily paused after repeated provider failures"
+		s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "circuit_skip", cmd, "CIRCUIT_OPEN", msg, true, 0, 0)
+		return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "CIRCUIT_OPEN", Message: msg, Retryable: true}}
+	}
+	st.mu.Unlock()
+
+	select {
+	case s.sems[sourceID] <- struct{}{}:
+		defer func() { <-s.sems[sourceID] }()
+	case <-ctx.Done():
+		return searchOutcome{failure: &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "CANCELLED", Message: ctx.Err().Error(), Retryable: true}}
+	}
+
+	timeout := s.apiTimeout
+	if caps.Channel == domain.ChannelBrowser {
+		timeout = s.browserTimeout
+	}
+	if lim := s.limiters[sourceID]; lim != nil {
+		lCtx, lCancel := context.WithTimeout(ctx, timeout)
+		_ = lim.Wait(lCtx)
+		lCancel()
+	}
+
+	queryText := cmd.Query
+	if !caps.SupportsDomainFilter && s.rust != nil {
+		if rw, err := s.rust.RewriteNativeQuery(ctx, cmd.Query, sourceID); err == nil && rw != "" {
+			queryText = rw
+		}
+	}
+
+	started := time.Now()
+	rCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	records, err := a.Search(rCtx, domain.SearchRequest{
+		QueryID:    hashQuery(queryText)[:16],
+		Query:      queryText,
+		Language:   cmd.Language,
+		MaxResults: cmd.MaxResultsPerSource,
+		Domain:     cmd.Domain,
+	})
+	latMS := int(time.Since(started).Milliseconds())
+	if err != nil {
+		code := "ADAPTER_ERROR"
+		retryable := false
+		if pe, ok := err.(*providers.ProviderError); ok {
+			code = pe.Code
+			retryable = pe.Retryable
+		} else if rCtx.Err() == context.DeadlineExceeded {
+			code = "TIMEOUT"
+			retryable = true
+		}
+		st.mu.Lock()
+		st.consecutiveFailures++
+		st.lastFailureCode = code
+		st.lastError = err.Error()
+		now := time.Now().UTC()
+		st.lastFailureAt = &now
+		if code == "RATE_LIMITED" && st.consecutiveFailures >= 2 {
+			st.openUntil = now.Add(2 * time.Minute)
+		} else if st.consecutiveFailures >= 3 {
+			st.openUntil = now.Add(5 * time.Minute)
+		}
+		st.mu.Unlock()
+		s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "failure", cmd, code, err.Error(), retryable, latMS, 0)
+		fail := &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: code, Message: err.Error(), Retryable: retryable}
+		if s.staleFallbackLoader != nil {
+			if cached, cerr := s.staleFallbackLoader(ctx, sourceID, cmd); cerr == nil && len(cached) > 0 {
+				sf := &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "STALE_CACHE_USED", Message: err.Error(), Retryable: true}
+				s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "recovered", cmd, "STALE_CACHE_USED", err.Error(), true, latMS, len(cached))
+				return searchOutcome{records: cached, failure: sf}
+			}
+		}
+		return searchOutcome{failure: fail}
+	}
+
+	fallbackUsed := false
+	for _, r := range records {
+		if fu, ok := r.RawPayload["fallback_used"].(bool); ok && fu {
+			fallbackUsed = true
+			break
+		}
+	}
+	now := time.Now().UTC()
+	if fallbackUsed {
+		st.mu.Lock()
+		st.consecutiveFailures = 1
+		st.openUntil = time.Time{}
+		st.lastFailureCode = "FALLBACK_USED"
+		st.lastError = "primary path failed; recovered via fallback"
+		st.lastFailureAt = &now
+		st.mu.Unlock()
+		sf := &domain.SourceFailure{SourceID: sourceID, AdapterID: caps.AdapterID, Code: "FALLBACK_USED", Message: "primary path failed; recovered via fallback", Retryable: true}
+		s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "recovered", cmd, "FALLBACK_USED", sf.Message, true, latMS, len(records))
+		return searchOutcome{records: records, failure: sf}
+	}
+	st.mu.Lock()
+	st.consecutiveFailures = 0
+	st.openUntil = time.Time{}
+	st.lastFailureCode = ""
+	st.lastError = ""
+	st.lastSuccessAt = &now
+	st.mu.Unlock()
+	s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "success", cmd, "", "", false, latMS, len(records))
+	return searchOutcome{records: records}
+}
+
+func (s *MultiSourceSearchService) recordAttempt(ctx context.Context, sourceID, adapterID, channel, outcome string, cmd domain.QuickSearchCommand, code, msg string, retryable bool, latencyMS, count int) {
+	if s.telemetry == nil {
+		return
+	}
+	_ = s.telemetry.Record(ctx, storage.AttemptEvent{
+		OccurredAt:    time.Now().UTC(),
+		SourceID:      sourceID,
+		AdapterID:     adapterID,
+		Channel:       channel,
+		Outcome:       outcome,
+		Code:          code,
+		Message:       msg,
+		Retryable:     retryable,
+		LatencyMS:     latencyMS,
+		ResultCount:   count,
+		QueryHash:     hashQuery(cmd.Query),
+		QueryLanguage: cmd.Language,
+		ProcessID:     os.Getpid(),
+	})
+}
+
+func hashQuery(q string) string {
+	sum := sha256.Sum256([]byte(q))
+	return hex.EncodeToString(sum[:])
+}
+
+var arxivURLRe = regexp.MustCompile(`(?i)/(?:abs|pdf)/((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7}))`)
+
+func CanonicalKeyLocal(rec domain.SearchResult) string {
+	for _, k := range []string{"doi", "arxiv", "github_repo_id", "openalex", "patent"} {
+		if v := strings.TrimSpace(rec.ExternalIdentifiers[k]); v != "" {
+			if k == "arxiv" {
+				if idx := strings.LastIndexAny(v, "vV"); idx > 0 && isDigits(v[idx+1:]) {
+					v = v[:idx]
+				}
+			}
+			return k + ":" + strings.ToLower(v)
+		}
+	}
+	u, err := url.Parse(rec.URL)
+	if err != nil {
+		return rec.URL
+	}
+	host := strings.TrimPrefix(strings.ToLower(u.Host), "www.")
+	if host == "arxiv.org" {
+		if m := arxivURLRe.FindStringSubmatch(u.Path); len(m) > 1 {
+			return "arxiv:" + strings.ToLower(m[1])
+		}
+	}
+	q := u.Query()
+	for k := range q {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "utm_") || lk == "fbclid" || lk == "gclid" || lk == "ref" || lk == "source" {
+			q.Del(k)
+		}
+	}
+	p := strings.TrimRight(u.Path, "/")
+	if p == "" {
+		p = "/"
+	}
+	out := url.URL{Scheme: strings.ToLower(u.Scheme), Host: strings.ToLower(u.Host), Path: p, RawQuery: q.Encode()}
+	return out.String()
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *MultiSourceSearchService) MergeRecords(ctx context.Context, records []domain.SearchResult) []domain.MergedSearchResult {
+	buckets := map[string][]domain.SearchResult{}
+	order := []string{}
+	for _, r := range records {
+		key := ""
+		if s.rust != nil {
+			if rk, err := s.rust.CanonicalKey(ctx, r); err == nil && rk != "" {
+				key = rk
+			}
+		}
+		if key == "" {
+			key = CanonicalKeyLocal(r)
+		}
+		if _, exists := buckets[key]; !exists {
+			order = append(order, key)
+		}
+		buckets[key] = append(buckets[key], r)
+	}
+	out := make([]domain.MergedSearchResult, 0, len(order))
+	for _, k := range order {
+		out = append(out, domain.MergedSearchResult{
+			CanonicalKey: k,
+			Primary:      buckets[k][0],
+			Occurrences:  buckets[k],
+		})
+	}
+	return out
+}

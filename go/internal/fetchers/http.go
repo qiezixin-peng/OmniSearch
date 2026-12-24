@@ -1,0 +1,94 @@
+package fetchers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"omnisearch/internal/security"
+)
+
+type SafeHTTPFetcher struct {
+	UserAgent string
+}
+
+func NewSafeHTTPFetcher() *SafeHTTPFetcher {
+	return &SafeHTTPFetcher{
+		UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OmniSearch/0.4.2",
+	}
+}
+
+func (f *SafeHTTPFetcher) Fetch(ctx context.Context, req FetchRequest) (FetchedDocument, error) {
+	if err := security.ValidatePublicURL(ctx, req.URL); err != nil {
+		return FetchedDocument{}, err
+	}
+	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 12 * time.Second
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = 30 * 1024 * 1024
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return security.ValidatePublicURL(r.Context(), r.URL.String())
+		},
+	}
+	hReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, req.URL, nil)
+	if err != nil {
+		return FetchedDocument{}, err
+	}
+	hReq.Header.Set("User-Agent", f.UserAgent)
+	hReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8")
+	resp, err := client.Do(hReq)
+	if err != nil {
+		return FetchedDocument{}, err
+	}
+	defer resp.Body.Close()
+
+	limited := io.LimitReader(resp.Body, int64(maxBytes)+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return FetchedDocument{}, err
+	}
+	if len(body) > maxBytes {
+		return FetchedDocument{}, fmt.Errorf("response exceeded max_bytes limit (%d)", maxBytes)
+	}
+	ct := resp.Header.Get("Content-Type")
+	lowerCT := strings.ToLower(ct)
+	isBinary := strings.Contains(lowerCT, "pdf") ||
+		strings.Contains(lowerCT, "officedocument") ||
+		strings.Contains(lowerCT, "octet-stream") ||
+		strings.Contains(lowerCT, "zip") ||
+		(len(body) >= 4 && string(body[:4]) == "%PDF") ||
+		(len(body) >= 4 && string(body[:4]) == "PK\x03\x04")
+
+	doc := FetchedDocument{
+		URL:         req.URL,
+		FinalURL:    resp.Request.URL.String(),
+		Mode:        ModeHTTP,
+		StatusCode:  resp.StatusCode,
+		ContentType: ct,
+		FetchedAt:   time.Now().UTC(),
+		Metadata:    map[string]any{"engine": "safe_http"},
+	}
+	if isBinary {
+		doc.RawBytes = body
+	} else {
+		doc.RawHTML = string(body)
+		doc.Markdown = string(body)
+	}
+	return doc, nil
+}
