@@ -196,6 +196,7 @@ suites:
         - tests/test_mcp.py
         - tests/test_startup.py
         - tests/test_init_clients.py
+        - tests/test_sidecar.py
       cwd: .
       timeout: 5m
       environment_allowlist:
@@ -233,6 +234,134 @@ suites:
       - fetchers
       - research_engine
     level: security
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_rust_core:
+    framework: command
+    command:
+      executable: cargo
+      args:
+        - test
+        - --manifest-path
+        - rust/omnisearch-core/Cargo.toml
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+        - PATH
+        - SystemRoot
+        - WINDIR
+        - COMSPEC
+        - USERPROFILE
+        - HOME
+        - LOCALAPPDATA
+        - APPDATA
+        - TEMP
+        - TMP
+        - CARGO_HOME
+        - RUSTUP_HOME
+        - GOPATH
+        - GOCACHE
+        - GOMODCACHE
+        - CGO_ENABLED
+    covers:
+      - rust_core
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  unit_go_daemon:
+    framework: command
+    command:
+      executable: go
+      args:
+        - test
+        - ./...
+      cwd: go
+      timeout: 5m
+      environment_allowlist:
+        - CI
+        - PATH
+        - SystemRoot
+        - WINDIR
+        - COMSPEC
+        - USERPROFILE
+        - HOME
+        - LOCALAPPDATA
+        - APPDATA
+        - TEMP
+        - TMP
+        - CARGO_HOME
+        - RUSTUP_HOME
+        - GOPATH
+        - GOCACHE
+        - GOMODCACHE
+        - CGO_ENABLED
+    covers:
+      - go_daemon
+    level: unit
+    critical: true
+    cache:
+      enabled: true
+      cross_commit: disabled
+      hermetic: false
+    platforms:
+      - windows
+    execution: once_per_change
+    portable: true
+    canonical_platform: windows
+
+  integration_rust_go_parity:
+    framework: pytest
+    command:
+      executable: .venv/Scripts/python.exe
+      args:
+        - -m
+        - pytest
+        - -q
+        - tests/test_rust_go_parity.py
+      cwd: .
+      timeout: 5m
+      environment_allowlist:
+        - CI
+        - PATH
+        - SystemRoot
+        - WINDIR
+        - COMSPEC
+        - USERPROFILE
+        - HOME
+        - LOCALAPPDATA
+        - APPDATA
+        - TEMP
+        - TMP
+        - CARGO_HOME
+        - RUSTUP_HOME
+        - GOPATH
+        - GOCACHE
+        - GOMODCACHE
+        - CGO_ENABLED
+    covers:
+      - rust_core
+      - go_daemon
+      - apps
+    level: integration
     critical: true
     cache:
       enabled: true

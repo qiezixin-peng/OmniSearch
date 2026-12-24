@@ -36,6 +36,9 @@ func (r *SourceRegistry) List(category, channel string) []domain.SourceDefinitio
 	out := make([]domain.SourceDefinition, 0, len(r.order))
 	for _, id := range r.order {
 		def := *r.sources[id]
+		if !def.EnabledByDefault {
+			continue
+		}
 		if category != "" && string(def.Category) != category {
 			continue
 		}

@@ -366,15 +366,24 @@ func (c *Client) ParseWikipediaPayload(ctx context.Context, payload map[string]a
 	return res, err
 }
 
+type SitemapURL struct {
+	URL     string  `json:"url"`
+	LastMod *string `json:"lastmod"`
+}
+
 type SitemapResult struct {
-	Kind     string   `json:"kind"`
-	URLs     []string `json:"urls"`
-	Sitemaps []string `json:"sitemaps"`
+	Kind     string       `json:"kind"`
+	URLs     []SitemapURL `json:"urls"`
+	Sitemaps []string     `json:"sitemaps"`
 }
 
 func (c *Client) ParseSitemap(ctx context.Context, xmlText, baseURL string) (SitemapResult, error) {
+	params := map[string]any{"xml": xmlText}
+	if baseURL != "" {
+		params["base_url"] = baseURL
+	}
 	var res SitemapResult
-	err := c.Call(ctx, "parse_sitemap", map[string]any{"xml": xmlText, "base_url": baseURL}, &res)
+	err := c.Call(ctx, "parse_sitemap", params, &res)
 	return res, err
 }
 
@@ -477,13 +486,18 @@ func (c *Client) RewriteNativeQuery(ctx context.Context, query, sourceID string)
 	return res.Query, err
 }
 
+type QueryVariantItem struct {
+	Language string `json:"language"`
+	Query    string `json:"query"`
+}
+
 type QueryAnalysis struct {
-	Language             string      `json:"language"`
-	Categories           []string    `json:"categories"`
-	NeedsCodeSources     bool        `json:"needs_code_sources"`
-	NeedsAcademicSources bool        `json:"needs_academic_sources"`
-	EnglishExpansion     *string     `json:"english_expansion"`
-	Variants             [][2]string `json:"variants"`
+	Language             string             `json:"language"`
+	Categories           []string           `json:"categories"`
+	NeedsCodeSources     bool               `json:"needs_code_sources"`
+	NeedsAcademicSources bool               `json:"needs_academic_sources"`
+	EnglishExpansion     *string            `json:"english_expansion"`
+	Variants             []QueryVariantItem `json:"variants"`
 }
 
 func (c *Client) AnalyzeQuery(ctx context.Context, text, origLang string, expandLimit int) (QueryAnalysis, error) {

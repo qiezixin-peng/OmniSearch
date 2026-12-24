@@ -70,7 +70,7 @@ func (s *ResearchExecutionService) PlanIfNeeded(ctx context.Context, researchID 
 		return nil
 	}
 	origLang := task.OriginalLanguage
-	variants := [][2]string{{origLang, task.Question}}
+	variants := []rustcore.QueryVariantItem{{Language: origLang, Query: task.Question}}
 	if s.rust != nil {
 		if analysis, err := s.rust.AnalyzeQuery(ctx, task.Question, origLang, task.Budget.MaxLanguages); err == nil {
 			if origLang == "auto" {
@@ -113,10 +113,10 @@ func (s *ResearchExecutionService) PlanIfNeeded(ctx context.Context, researchID 
 	langs := []string{}
 	queries := []domain.QueryVariant{}
 	for _, v := range variants {
-		langs = append(langs, v[0])
+		langs = append(langs, v.Language)
 		queries = append(queries, domain.QueryVariant{
 			ID: uuid.NewString(), ResearchID: researchID, SubQuestionID: sqID,
-			Language: v[0], Query: v[1], ExpansionRound: 1,
+			Language: v.Language, Query: v.Query, ExpansionRound: 1,
 			Sources: chosen, Purpose: "initial_dual_channel_discovery",
 		})
 	}

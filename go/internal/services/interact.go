@@ -136,15 +136,22 @@ func (s *PageInteractionService) Interact(ctx context.Context, req PageInteractR
 		}
 		payload, err = s.ego.Interact(ctx, req.URL, req.Actions, spaceID, "OmniSearch interact", timeoutMS, keep, req.CloseSession, challengeMarkers)
 	} else {
-		payload, err = s.sidecar.Interact(ctx, map[string]any{
-			"url":                  req.URL,
+		acts := req.Actions
+		if acts == nil {
+			acts = []map[string]any{}
+		}
+		sidecarPayload := map[string]any{
 			"session_id":           sid,
-			"actions":              req.Actions,
+			"actions":              acts,
 			"keep_session":         keep,
 			"close_session":        req.CloseSession,
 			"timeout_ms":           timeoutMS,
 			"chrome_user_data_dir": s.profileRoot,
-		})
+		}
+		if req.URL != "" {
+			sidecarPayload["url"] = req.URL
+		}
+		payload, err = s.sidecar.Interact(ctx, sidecarPayload)
 	}
 	if err != nil {
 		return PageInteractResult{}, err
@@ -174,6 +181,9 @@ func (s *PageInteractionService) Interact(ctx context.Context, req PageInteractR
 		title, _ = meta["title"].(string)
 	}
 	ct, _ := payload["contentType"].(string)
+	if ct == "" {
+		ct, _ = payload["content_type"].(string)
+	}
 	if ct == "" {
 		ct = "text/html"
 	}
@@ -217,11 +227,13 @@ func (s *PageInteractionService) Interact(ctx context.Context, req PageInteractR
 		s.sessions[sid] = &interactSession{backend: backend, lastURL: finalURL, egoSpaceID: spPtr}
 	}
 	outputs := []map[string]any{}
-	if rawOut, ok := payload["actionOutputs"].([]any); ok {
-		for _, item := range rawOut {
-			if m, ok := item.(map[string]any); ok {
-				outputs = append(outputs, m)
-			}
+	rawOut, ok := payload["actionOutputs"].([]any)
+	if !ok {
+		rawOut, _ = payload["action_outputs"].([]any)
+	}
+	for _, item := range rawOut {
+		if m, ok := item.(map[string]any); ok {
+			outputs = append(outputs, m)
 		}
 	}
 	return PageInteractResult{

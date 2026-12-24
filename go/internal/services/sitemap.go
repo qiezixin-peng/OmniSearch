@@ -118,7 +118,7 @@ func (m *SiteMapper) Map(ctx context.Context, req SiteMapRequest) (SiteMapReport
 				}
 			}
 			for _, u := range parsed.URLs {
-				addURL(u, "sitemap")
+				addURL(u.URL, "sitemap")
 			}
 		}
 	}

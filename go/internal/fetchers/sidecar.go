@@ -147,12 +147,20 @@ func (s *StealthSidecarClient) Fetch(ctx context.Context, backend string, req Fe
 	if err != nil {
 		return FetchedDocument{}, err
 	}
+	timeoutMS := req.TimeoutMS
+	if timeoutMS < 1000 {
+		timeoutMS = 15000
+	}
+	maxBytes := req.MaxBytes
+	if maxBytes < 1024 {
+		maxBytes = 30 * 1024 * 1024
+	}
 	body := map[string]any{
 		"backend":              backend,
 		"mode":                 string(req.Mode),
 		"url":                  req.URL,
-		"timeout_ms":           req.TimeoutMS,
-		"max_bytes":            req.MaxBytes,
+		"timeout_ms":           timeoutMS,
+		"max_bytes":            maxBytes,
 		"chrome_user_data_dir": nilIfEmpty(req.ChromeUserDataDir),
 		"cdp_url":              nilIfEmpty(req.CDPURL),
 		"cdp_new_context":      req.CDPNewContext,

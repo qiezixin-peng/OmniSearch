@@ -14,6 +14,7 @@ modules:
       - .env.example
       - alembic.ini
       - requirements*.lock
+      - .gitignore
       - .github/**
     depends_on: []
     criticality: high
@@ -115,6 +116,30 @@ modules:
       - src/omnisearch/apps/mcp/gateway.py
       - src/omnisearch/apps/mcp/server.py
       - src/omnisearch/apps/mcp/vnext_tools.py
+      - src/omnisearch/apps/sidecar.py
+    contracts:
+      - omnisearch-rest-api
+      - omnisearch-mcp-tools
+
+  rust_core:
+    paths:
+      - rust/**
+    depends_on: []
+    criticality: high
+
+  go_daemon:
+    paths:
+      - go/**
+    depends_on:
+      - foundation
+      - rust_core
+      - apps
+    criticality: high
+    public_api_paths:
+      - go/cmd/omnisearchd/main.go
+      - go/cmd/omnisearch/main.go
+      - go/internal/api/server.go
+      - go/internal/mcp/server.go
     contracts:
       - omnisearch-rest-api
       - omnisearch-mcp-tools
