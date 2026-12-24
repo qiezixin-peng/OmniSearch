@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -44,6 +45,10 @@ func (r *Runtime) StartWorker(parent context.Context) {
 }
 
 func (r *Runtime) runJob(ctx context.Context, lease *storage.JobLease) error {
+	return r.runJobWithHeartbeat(ctx, lease, 30*time.Second)
+}
+
+func (r *Runtime) runJobWithHeartbeat(ctx context.Context, lease *storage.JobLease, interval time.Duration) error {
 	rid, _ := lease.Payload["research_id"].(string)
 	// Legacy queue probes have an empty JSON object and require no research work.
 	if lease.Payload != nil && len(lease.Payload) == 0 {
@@ -54,17 +59,19 @@ func (r *Runtime) runJob(ctx context.Context, lease *storage.JobLease) error {
 	}
 	work, stop := context.WithCancel(ctx)
 	defer stop()
+	var heartbeatErr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-work.Done():
 				return
 			case <-ticker.C:
-				if err := r.Jobs.Heartbeat(work, lease, 120); err != nil {
+				if err := r.Jobs.Heartbeat(work, lease, 120); err != nil && work.Err() == nil {
+					heartbeatErr = err
 					stop()
 					return
 				}
@@ -82,6 +89,13 @@ func (r *Runtime) runJob(ctx context.Context, lease *storage.JobLease) error {
 		release, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		return r.Jobs.Fail(release, lease, "worker stopped", true)
+	}
+	// A lost heartbeat is an infrastructure interruption, not a research failure.
+	if errors.Is(heartbeatErr, storage.ErrStaleLease) || errors.Is(err, storage.ErrStaleLease) {
+		return storage.ErrStaleLease
+	}
+	if heartbeatErr != nil {
+		return r.Jobs.Fail(ctx, lease, fmt.Sprintf("heartbeat: %v", heartbeatErr), true)
 	}
 	if lease.Attempts < 3 {
 		return r.Jobs.Fail(ctx, lease, err.Error(), true)

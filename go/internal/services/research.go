@@ -145,6 +145,12 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 }
 
 func (s *ResearchExecutionService) execute(ctx context.Context, researchID string, lease *storage.JobLease) (ResearchRunReport, error) {
+	if lease != nil {
+		if lease.Payload["research_id"] != researchID {
+			return ResearchRunReport{}, storage.ErrStaleLease
+		}
+		ctx = storage.WithResearchLease(ctx, lease)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if _, busy := s.active.LoadOrStore(researchID, cancel); busy {

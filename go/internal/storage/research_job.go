@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -38,6 +40,35 @@ func (r *ResearchRepository) FailResearchJob(ctx context.Context, lease *JobLeas
 	}
 	if err := r.db.settleJob(ctx, tx, lease, "failed", msg); err != nil {
 		return err
+	}
+	return tx.Commit()
+}
+
+type researchLeaseKey struct{}
+
+// WithResearchLease binds worker writes to the claimed generation. Direct API
+// execution does not have a queue lease.
+func WithResearchLease(ctx context.Context, lease *JobLease) context.Context {
+	return context.WithValue(ctx, researchLeaseKey{}, lease)
+}
+
+// Check ownership after the data writes, in the same transaction. The job row
+// remains locked through commit, so a takeover cannot race this check.
+func (d *Database) commitResearchWrite(ctx context.Context, tx *sql.Tx) error {
+	lease, _ := ctx.Value(researchLeaseKey{}).(*JobLease)
+	if lease != nil {
+		lock := ""
+		if d.Dialect == DialectPostgres {
+			lock = " FOR UPDATE"
+		}
+		var valid int
+		err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT 1 FROM worker_jobs WHERE id=%s AND status='running' AND lease_owner=%s AND fencing_token=%s AND lease_expires_at>%s%s", d.ph(1), d.ph(2), d.ph(3), d.ph(4), lock), lease.ID, lease.WorkerID, lease.FencingToken, formatTime(time.Now().UTC())).Scan(&valid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStaleLease
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

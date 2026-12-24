@@ -199,7 +199,7 @@ func (r *DocumentRepository) Store(ctx context.Context, doc domain.AcquiredDocum
 			return domain.StoredDocument{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := r.db.commitResearchWrite(ctx, tx); err != nil {
 		return domain.StoredDocument{}, err
 	}
 	tx = nil
@@ -231,7 +231,7 @@ func (r *DocumentRepository) linkResult(ctx context.Context, researchID, resultI
 	if err := r.linkResultTx(ctx, tx, researchID, resultID, docID, verID, nowStr); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return r.db.commitResearchWrite(ctx, tx)
 }
 
 func (r *DocumentRepository) linkResultTx(ctx context.Context, tx *sql.Tx, researchID, resultID, docID, verID, nowStr string) error {

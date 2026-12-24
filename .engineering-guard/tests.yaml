@@ -400,7 +400,7 @@ regressions:
       - go/internal/api/server.go
   - id: go-worker-recovery
     suite: unit_go_daemon
-    description: Exercise transient and persistent writes, expired leases and atomic job completion
+    description: Exercise write failures, interrupted heartbeats, stale worker re-entry and atomic job completion
     trigger_paths:
       - go/internal/services/worker*.go
       - go/internal/services/research.go

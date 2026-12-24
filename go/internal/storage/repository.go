@@ -265,7 +265,7 @@ func (r *ResearchRepository) ChangeStatus(ctx context.Context, researchID string
 	if err := r.appendEventTx(ctx, tx, researchID, evType, payload); err != nil {
 		return domain.ResearchTask{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := r.db.commitResearchWrite(ctx, tx); err != nil {
 		return domain.ResearchTask{}, err
 	}
 	task.Status = next
@@ -399,7 +399,7 @@ func (r *ResearchRepository) ApplyPlan(ctx context.Context, researchID, origLang
 	}); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return r.db.commitResearchWrite(ctx, tx)
 }
 
 func (r *ResearchRepository) AddQueryVariant(ctx context.Context, q domain.QueryVariant) error {
@@ -454,10 +454,18 @@ func requireUpdate(result sql.Result, err error) error {
 }
 
 func (r *ResearchRepository) MarkQueryStarted(ctx context.Context, queryID string) error {
-	return requireUpdate(r.db.DB.ExecContext(ctx,
+	tx, err := r.db.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := requireUpdate(tx.ExecContext(ctx,
 		fmt.Sprintf("UPDATE query_variants SET status = 'running', attempts = attempts + 1, completed_at = NULL WHERE id = %s AND (status IN ('pending','running','failed') OR (status='completed' AND failure_count>0)) AND EXISTS (SELECT 1 FROM research_tasks WHERE id=query_variants.research_id AND status='running')", r.db.ph(1)),
 		queryID,
-	))
+	)); err != nil {
+		return err
+	}
+	return r.db.commitResearchWrite(ctx, tx)
 }
 
 func (r *ResearchRepository) PersistSearchResponse(ctx context.Context, queryID string, resp domain.QuickSearchResponse) error {
@@ -573,7 +581,7 @@ func (r *ResearchRepository) PersistSearchResponse(ctx context.Context, queryID 
 	)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return r.db.commitResearchWrite(ctx, tx)
 }
 
 func (r *ResearchRepository) ReconcileCancelledQueries(ctx context.Context) error {
