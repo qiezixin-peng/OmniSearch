@@ -314,10 +314,12 @@ func (r *ResearchRepository) RecordEvent(ctx context.Context, researchID, eventT
 
 func (r *ResearchRepository) appendEventTx(ctx context.Context, tx *sql.Tx, researchID, eventType string, payload map[string]any) error {
 	var maxSeq int
-	_ = tx.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT COALESCE(MAX(sequence), 0) FROM research_events WHERE research_id = %s", r.db.ph(1)),
 		researchID,
-	).Scan(&maxSeq)
+	).Scan(&maxSeq); err != nil {
+		return err
+	}
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -586,7 +588,7 @@ func (r *ResearchRepository) ReconcileCancelledQueries(ctx context.Context) erro
 }
 
 // FinishRound commits coverage and result events only while this round still owns the task.
-func (r *ResearchRepository) FinishRound(ctx context.Context, task domain.ResearchTask, covered map[string]bool, target domain.ResearchStatus, payload map[string]any) error {
+func (r *ResearchRepository) FinishRound(ctx context.Context, lease *JobLease, task domain.ResearchTask, covered map[string]bool, target domain.ResearchStatus, payload map[string]any) error {
 	if _, err := domain.Transition(domain.StatusRunning, target); err != nil {
 		return err
 	}
@@ -618,6 +620,14 @@ func (r *ResearchRepository) FinishRound(ctx context.Context, task domain.Resear
 	}
 	if err := r.appendEventTx(ctx, tx, task.ID, "STATUS_CHANGED", map[string]any{"from": "running", "to": string(target)}); err != nil {
 		return err
+	}
+	if lease != nil {
+		if lease.Payload["research_id"] != task.ID {
+			return ErrStaleLease
+		}
+		if err := r.db.settleJob(ctx, tx, lease, "completed", ""); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

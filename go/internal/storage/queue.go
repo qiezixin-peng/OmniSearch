@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -150,14 +151,17 @@ func (q *JobQueue) Heartbeat(ctx context.Context, lease *JobLease, leaseSeconds 
 	expires := now.Add(time.Duration(leaseSeconds) * time.Second)
 	res, err := q.db.DB.ExecContext(ctx,
 		fmt.Sprintf(`UPDATE worker_jobs SET lease_expires_at = %s, updated_at = %s
-			WHERE id = %s AND status = 'running' AND lease_owner = %s AND fencing_token = %s`,
-			q.db.ph(1), q.db.ph(2), q.db.ph(3), q.db.ph(4), q.db.ph(5)),
-		formatTime(expires), formatTime(now), lease.ID, lease.WorkerID, lease.FencingToken,
+			WHERE id = %s AND status = 'running' AND lease_owner = %s AND fencing_token = %s AND lease_expires_at > %s`,
+			q.db.ph(1), q.db.ph(2), q.db.ph(3), q.db.ph(4), q.db.ph(5), q.db.ph(6)),
+		formatTime(expires), formatTime(now), lease.ID, lease.WorkerID, lease.FencingToken, formatTime(now),
 	)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n != 1 {
 		return ErrStaleLease
 	}
@@ -165,45 +169,40 @@ func (q *JobQueue) Heartbeat(ctx context.Context, lease *JobLease, leaseSeconds 
 	return nil
 }
 
-func (q *JobQueue) Complete(ctx context.Context, lease *JobLease) error {
+type jobExecutor interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// settleJob also runs inside the transaction committing a research round.
+func (d *Database) settleJob(ctx context.Context, exec jobExecutor, lease *JobLease, status, msg string) error {
+	if len(msg) > 4000 {
+		msg = strings.ToValidUTF8(msg[:4000], "")
+	}
 	now := formatTime(time.Now().UTC())
-	res, err := q.db.DB.ExecContext(ctx,
-		fmt.Sprintf(`UPDATE worker_jobs SET status = 'completed', lease_owner = NULL, lease_expires_at = NULL, updated_at = %s
-			WHERE id = %s AND status = 'running' AND lease_owner = %s AND fencing_token = %s`,
-			q.db.ph(1), q.db.ph(2), q.db.ph(3), q.db.ph(4)),
-		now, lease.ID, lease.WorkerID, lease.FencingToken,
-	)
+	res, err := exec.ExecContext(ctx, fmt.Sprintf("UPDATE worker_jobs SET status=%s,lease_owner=NULL,lease_expires_at=NULL,last_error=NULLIF(%s,''),updated_at=%s "+
+		"WHERE id=%s AND status='running' AND lease_owner=%s AND fencing_token=%s AND lease_expires_at>%s",
+		d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5), d.ph(6), d.ph(7)), status, msg, now, lease.ID, lease.WorkerID, lease.FencingToken, now)
 	if err != nil {
 		return err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n != 1 {
 		return ErrStaleLease
 	}
 	return nil
 }
 
-func (q *JobQueue) Fail(ctx context.Context, lease *JobLease, errMsg string, retry bool) error {
+func (q *JobQueue) Complete(ctx context.Context, lease *JobLease) error {
+	return q.db.settleJob(ctx, q.db.DB, lease, "completed", "")
+}
+
+func (q *JobQueue) Fail(ctx context.Context, lease *JobLease, msg string, retry bool) error {
 	status := "failed"
 	if retry {
 		status = "queued"
 	}
-	if len(errMsg) > 4000 {
-		errMsg = errMsg[:4000]
-	}
-	now := formatTime(time.Now().UTC())
-	res, err := q.db.DB.ExecContext(ctx,
-		fmt.Sprintf(`UPDATE worker_jobs SET status = %s, lease_owner = NULL, lease_expires_at = NULL, last_error = %s, updated_at = %s
-			WHERE id = %s AND status = 'running' AND lease_owner = %s AND fencing_token = %s`,
-			q.db.ph(1), q.db.ph(2), q.db.ph(3), q.db.ph(4), q.db.ph(5), q.db.ph(6)),
-		status, errMsg, now, lease.ID, lease.WorkerID, lease.FencingToken,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n != 1 {
-		return ErrStaleLease
-	}
-	return nil
+	return q.db.settleJob(ctx, q.db.DB, lease, status, msg)
 }

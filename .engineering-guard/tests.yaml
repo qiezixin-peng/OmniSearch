@@ -398,3 +398,10 @@ regressions:
       - go/internal/services/research.go
       - go/internal/mcp/server.go
       - go/internal/api/server.go
+  - id: go-worker-recovery
+    suite: unit_go_daemon
+    description: Exercise transient and persistent writes, expired leases and atomic job completion
+    trigger_paths:
+      - go/internal/services/worker*.go
+      - go/internal/services/research.go
+      - go/internal/storage/**

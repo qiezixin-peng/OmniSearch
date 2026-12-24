@@ -166,7 +166,7 @@ func TestCancelledResearchRejectsLateWrites(t *testing.T) {
 	if err := r.PersistSearchResponse(ctx, "q", domain.QuickSearchResponse{}); err == nil {
 		t.Fatal("accepted late result")
 	}
-	if err := r.FinishRound(ctx, task, nil, domain.StatusCompleted, nil); err == nil {
+	if err := r.FinishRound(ctx, lease, task, nil, domain.StatusCompleted, nil); err == nil {
 		t.Fatal("accepted late completion")
 	}
 	queries, err := r.LoadQueries(ctx, task.ID)

@@ -141,6 +141,10 @@ func (s *ResearchExecutionService) Cancel(ctx context.Context, id string) (domai
 }
 
 func (s *ResearchExecutionService) Execute(ctx context.Context, researchID string) (ResearchRunReport, error) {
+	return s.execute(ctx, researchID, nil)
+}
+
+func (s *ResearchExecutionService) execute(ctx context.Context, researchID string, lease *storage.JobLease) (ResearchRunReport, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if _, busy := s.active.LoadOrStore(researchID, cancel); busy {
@@ -308,7 +312,7 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 	if !passed {
 		finalStatus = domain.StatusPartial
 	}
-	if err := s.repo.FinishRound(ctx, task, coveredMap, finalStatus, payload); err != nil {
+	if err := s.repo.FinishRound(ctx, lease, task, coveredMap, finalStatus, payload); err != nil {
 		return ResearchRunReport{}, err
 	}
 	return ResearchRunReport{
@@ -486,53 +490,6 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		SiteMapper: mapper, Crawler: crawler, Extractor: extractor,
 		Interactor: interactor, Research: researchSvc,
 	}, nil
-}
-
-func (r *Runtime) StartWorker(parent context.Context) {
-	ctx, cancel := context.WithCancel(parent)
-	r.workerCancel = cancel
-	r.workerWG.Add(1)
-	go func() {
-		defer r.workerWG.Done()
-		workerID := "omnisearchd-" + uuid.NewString()[:8]
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				lease, err := r.Jobs.Claim(ctx, workerID, 120)
-				if err != nil || lease == nil {
-					continue
-				}
-				if rid, ok := lease.Payload["research_id"].(string); ok && rid != "" {
-					hbCtx, hbCancel := context.WithCancel(ctx)
-					go func(l *storage.JobLease) {
-						ht := time.NewTicker(30 * time.Second)
-						defer ht.Stop()
-						for {
-							select {
-							case <-hbCtx.Done():
-								return
-							case <-ht.C:
-								_ = r.Jobs.Heartbeat(hbCtx, l, 120)
-							}
-						}
-					}(lease)
-					_, rerr := r.Research.Execute(ctx, rid)
-					hbCancel()
-					if rerr != nil {
-						_ = r.Jobs.Fail(ctx, lease, rerr.Error(), false)
-					} else {
-						_ = r.Jobs.Complete(ctx, lease)
-					}
-				} else {
-					_ = r.Jobs.Complete(ctx, lease)
-				}
-			}
-		}
-	}()
 }
 
 func (r *Runtime) RuntimeDiagnostics() map[string]any {
