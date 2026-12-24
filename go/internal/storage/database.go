@@ -293,14 +293,27 @@ func (d *Database) CreateSchema(ctx context.Context) error {
 		)`)
 		if err == nil {
 			// Existing Python databases may contain chunks predating the FTS table.
-			_, err = d.DB.ExecContext(ctx, `INSERT INTO document_chunks_fts
+			tx, err := d.DB.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			// Repair earlier backfills which copied empty offset-only chunks.
+			if _, err = tx.ExecContext(ctx, "DELETE FROM document_chunks_fts WHERE (content IS NULL OR content='') AND end_offset>start_offset"); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO document_chunks_fts
                 (chunk_id, version_id, document_id, url, ordinal, start_offset, end_offset, content)
-                SELECT c.id, c.version_id, d.id, d.canonical_url, c.ordinal, c.start_offset, c.end_offset, c.text
+                SELECT c.id, c.version_id, d.id, d.canonical_url, c.ordinal, c.start_offset, c.end_offset,
+                COALESCE(NULLIF(c.text,''), substr(v.text,c.start_offset+1,c.end_offset-c.start_offset))
                 FROM document_chunks c JOIN document_versions v ON v.id=c.version_id
                 JOIN documents d ON d.id=v.document_id
                 WHERE c.id NOT IN (SELECT chunk_id FROM document_chunks_fts WHERE chunk_id IS NOT NULL)`)
 			if err != nil {
 				return fmt.Errorf("backfill chunk index: %w", err)
+			}
+			if err := tx.Commit(); err != nil {
+				return err
 			}
 			d.ftsOK = true
 		}

@@ -185,11 +185,13 @@ func (r *DocumentRepository) Store(ctx context.Context, doc domain.AcquiredDocum
 			return domain.StoredDocument{}, err
 		}
 		if r.db.HasFTS5() {
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO document_chunks_fts (chunk_id, version_id, document_id, url, ordinal, start_offset, end_offset, content)
 				 VALUES (?,?,?,?,?,?,?,?)`,
 				chunkID, versionID, docID, canonicalURL, ch.Ordinal, ch.StartOffset, ch.EndOffset, ch.Text,
-			)
+			); err != nil {
+				return domain.StoredDocument{}, err
+			}
 		}
 	}
 	if researchID != "" && resultID != "" {
@@ -234,6 +236,13 @@ func (r *DocumentRepository) linkResult(ctx context.Context, researchID, resultI
 
 func (r *DocumentRepository) linkResultTx(ctx context.Context, tx *sql.Tx, researchID, resultID, docID, verID, nowStr string) error {
 	var exists int
+	guard := fmt.Sprintf("SELECT 1 FROM research_tasks WHERE id=%s AND status<>'cancelled'", r.db.ph(1))
+	if r.db.Dialect == DialectPostgres {
+		guard += " FOR UPDATE"
+	}
+	if err := tx.QueryRowContext(ctx, guard, researchID).Scan(&exists); err != nil {
+		return err
+	}
 	err := tx.QueryRowContext(ctx,
 		fmt.Sprintf("SELECT 1 FROM result_documents WHERE research_id = %s AND result_id = %s", r.db.ph(1), r.db.ph(2)),
 		researchID, resultID,

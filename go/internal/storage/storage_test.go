@@ -67,6 +67,15 @@ func TestSQLiteSchemaFTS5AndQueue(t *testing.T) {
 		if err := db.DB.QueryRow("SELECT count(*) FROM document_chunks_fts").Scan(&count); err != nil || count != 1 {
 			t.Fatalf("backfill count=%d err=%v", count, err)
 		}
+		var content string
+		if err := db.DB.QueryRow("SELECT content FROM document_chunks_fts WHERE document_chunks_fts MATCH 'orchestrator'").Scan(&content); err != nil || content != doc.Text {
+			t.Fatalf("incorrect index content %q: %v", content, err)
+		}
+		if i == 0 {
+			if _, err := db.DB.Exec("UPDATE document_chunks_fts SET content=''"); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	hits, err := docRepo.SearchChunks(ctx, "orchestrator", "", 10)
 	if err != nil || len(hits) != 1 {
@@ -94,5 +103,74 @@ func TestSQLiteSchemaFTS5AndQueue(t *testing.T) {
 	}
 	if err := q.Complete(ctx, lease); err != nil {
 		t.Fatalf("complete failed: %v", err)
+	}
+}
+
+func TestCancelledResearchRejectsLateWrites(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open("sqlite:///" + filepath.ToSlash(filepath.Join(t.TempDir(), "cancel.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.CreateSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := NewResearchRepository(db, nil)
+	task, err := r.Create(ctx, domain.ResearchCreate{Question: "research cancellation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ApplyPlan(ctx, task.ID, "en", []domain.SubQuestion{{ID: "a", Objective: "source"}}, []domain.QueryVariant{{ID: "q", SubQuestionID: "a", Language: "en", Query: "source"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ChangeStatus(ctx, task.ID, domain.StatusRunning, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec("UPDATE query_variants SET status='completed',failure_count=1,result_count=1 WHERE id='q'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ChangeStatus(ctx, task.ID, domain.StatusPartial, nil); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewJobQueue(db)
+	id, err := jobs.ContinueResearch(ctx, task.ID, task.CurrentRound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := jobs.ContinueResearch(ctx, task.ID, task.CurrentRound); err != nil || again != id {
+		t.Fatalf("duplicate job %s %v", again, err)
+	}
+	lease, err := jobs.Claim(ctx, "worker", 60)
+	if err != nil || lease == nil {
+		t.Fatal("claim", err)
+	}
+	if _, err := r.ChangeStatus(ctx, task.ID, domain.StatusRunning, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.MarkQueryStarted(ctx, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ChangeStatus(ctx, task.ID, domain.StatusCancelled, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := jobs.ContinueResearch(ctx, task.ID, task.CurrentRound); err == nil {
+		t.Fatal("queued cancelled work")
+	}
+	if err := jobs.Complete(ctx, lease); err != ErrStaleLease {
+		t.Fatal("lease still valid", err)
+	}
+	if err := r.MarkQueryStarted(ctx, "q"); err == nil {
+		t.Fatal("restarted cancelled query")
+	}
+	if err := r.PersistSearchResponse(ctx, "q", domain.QuickSearchResponse{}); err == nil {
+		t.Fatal("accepted late result")
+	}
+	if err := r.FinishRound(ctx, task, nil, domain.StatusCompleted, nil); err == nil {
+		t.Fatal("accepted late completion")
+	}
+	queries, err := r.LoadQueries(ctx, task.ID)
+	if err != nil || len(queries) != 1 || queries[0].Status != "cancelled" {
+		t.Fatalf("queries=%+v err=%v", queries, err)
 	}
 }

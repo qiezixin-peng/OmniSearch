@@ -390,3 +390,11 @@ regressions:
       - go/internal/providers/google_links*.go
       - go/internal/providers/api_http*.go
       - go/internal/rustcore/client.go
+  - id: go-research-cancellation-and-fts
+    suite: unit_go_daemon
+    description: Verify cancellation fencing, continuation idempotency and historical FTS content repair
+    trigger_paths:
+      - go/internal/storage/**
+      - go/internal/services/research.go
+      - go/internal/mcp/server.go
+      - go/internal/api/server.go

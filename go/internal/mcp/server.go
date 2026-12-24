@@ -513,10 +513,14 @@ func (s *Server) registerAll() {
 		objSchema(map[string]any{"research_id": map[string]any{"type": "string"}}, "research_id"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			rid := strArg(args, "research_id")
-			if _, err := s.rt.Repository.Get(ctx, rid); err != nil {
+			task, err := s.rt.Repository.Get(ctx, rid)
+			if err != nil {
 				return nil, err
 			}
-			job, err := s.rt.Jobs.Enqueue(ctx, "research", map[string]any{"research_id": rid}, "research-cont:"+rid+":"+uuid.NewString()[:8])
+			if task.Status != domain.StatusPartial {
+				return nil, fmt.Errorf("only partial research can continue (status %s)", task.Status)
+			}
+			job, err := s.rt.Jobs.ContinueResearch(ctx, rid, task.CurrentRound)
 			if err != nil {
 				return nil, err
 			}
@@ -527,7 +531,7 @@ func (s *Server) registerAll() {
 		objSchema(map[string]any{"research_id": map[string]any{"type": "string"}}, "research_id"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			rid := strArg(args, "research_id")
-			task, err := s.rt.Repository.ChangeStatus(ctx, rid, domain.StatusCancelled, nil)
+			task, err := s.rt.Research.Cancel(ctx, rid)
 			if err != nil {
 				return nil, err
 			}

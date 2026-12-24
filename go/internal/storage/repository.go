@@ -233,10 +233,10 @@ func (r *ResearchRepository) ChangeStatus(ctx context.Context, researchID string
 		return domain.ResearchTask{}, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx,
-		fmt.Sprintf("UPDATE research_tasks SET status = %s, updated_at = %s WHERE id = %s", r.db.ph(1), r.db.ph(2), r.db.ph(3)),
-		string(next), formatTime(now), researchID,
-	); err != nil {
+	if err := requireUpdate(tx.ExecContext(ctx,
+		fmt.Sprintf("UPDATE research_tasks SET status = %s, updated_at = %s WHERE id = %s AND status = %s", r.db.ph(1), r.db.ph(2), r.db.ph(3), r.db.ph(4)),
+		string(next), formatTime(now), researchID, string(task.Status),
+	)); err != nil {
 		return domain.ResearchTask{}, err
 	}
 	if payload == nil {
@@ -247,11 +247,20 @@ func (r *ResearchRepository) ChangeStatus(ctx context.Context, researchID string
 	evType := "STATUS_CHANGED"
 	if target == domain.StatusCancelled {
 		evType = "TASK_CANCELLED"
-		_, _ = tx.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			fmt.Sprintf("UPDATE query_variants SET status = 'cancelled', completed_at = %s WHERE research_id = %s AND status IN ('pending','running','failed')",
 				r.db.ph(1), r.db.ph(2)),
 			formatTime(now), researchID,
-		)
+		); err != nil {
+			return domain.ResearchTask{}, err
+		}
+		field := "json_extract(payload, '$.research_id')"
+		if r.db.Dialect == DialectPostgres {
+			field = "payload->>'research_id'"
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("UPDATE worker_jobs SET status='cancelled', lease_owner=NULL, lease_expires_at=NULL, updated_at=%s WHERE job_type IN ('research','research.execute') AND status IN ('running','queued') AND %s=%s", r.db.ph(1), field, r.db.ph(2)), formatTime(now), researchID); err != nil {
+			return domain.ResearchTask{}, err
+		}
 	}
 	if err := r.appendEventTx(ctx, tx, researchID, evType, payload); err != nil {
 		return domain.ResearchTask{}, err
@@ -336,11 +345,11 @@ func (r *ResearchRepository) ApplyPlan(ctx context.Context, researchID, origLang
 		return errors.New("research task already has a persisted plan")
 	}
 	now := formatTime(time.Now().UTC())
-	if _, err := tx.ExecContext(ctx,
-		fmt.Sprintf("UPDATE research_tasks SET original_language = %s, status = 'planned', updated_at = %s WHERE id = %s",
+	if err := requireUpdate(tx.ExecContext(ctx,
+		fmt.Sprintf("UPDATE research_tasks SET original_language = %s, status = 'planned', updated_at = %s WHERE id = %s AND status = 'draft'",
 			r.db.ph(1), r.db.ph(2), r.db.ph(3)),
 		origLang, now, researchID,
-	); err != nil {
+	)); err != nil {
 		return err
 	}
 	for i, sq := range subQuestions {
@@ -431,12 +440,22 @@ func (r *ResearchRepository) LoadQueries(ctx context.Context, researchID string)
 	return out, nil
 }
 
-func (r *ResearchRepository) MarkQueryStarted(ctx context.Context, queryID string) error {
-	_, err := r.db.DB.ExecContext(ctx,
-		fmt.Sprintf("UPDATE query_variants SET status = 'running', attempts = attempts + 1, completed_at = NULL WHERE id = %s", r.db.ph(1)),
-		queryID,
-	)
+func requireUpdate(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n != 1 {
+		return errors.New("research state changed during operation")
+	}
 	return err
+}
+
+func (r *ResearchRepository) MarkQueryStarted(ctx context.Context, queryID string) error {
+	return requireUpdate(r.db.DB.ExecContext(ctx,
+		fmt.Sprintf("UPDATE query_variants SET status = 'running', attempts = attempts + 1, completed_at = NULL WHERE id = %s AND (status IN ('pending','running','failed') OR (status='completed' AND failure_count>0)) AND EXISTS (SELECT 1 FROM research_tasks WHERE id=query_variants.research_id AND status='running')", r.db.ph(1)),
+		queryID,
+	))
 }
 
 func (r *ResearchRepository) PersistSearchResponse(ctx context.Context, queryID string, resp domain.QuickSearchResponse) error {
@@ -516,10 +535,12 @@ func (r *ResearchRepository) PersistSearchResponse(ctx context.Context, queryID 
 			disc[queryID] = occs
 			payloadMap["discoveries"] = disc
 			pJSON, _ := json.Marshal(payloadMap)
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				fmt.Sprintf("UPDATE search_results SET raw_payload = %s WHERE id = %s", r.db.ph(1), r.db.ph(2)),
 				string(pJSON), existingID,
-			)
+			); err != nil {
+				return err
+			}
 		} else {
 			return err
 		}
@@ -529,21 +550,25 @@ func (r *ResearchRepository) PersistSearchResponse(ctx context.Context, queryID 
 			queryID, existingID,
 		).Scan(&discExists)
 		if errors.Is(err, sql.ErrNoRows) {
-			_, _ = tx.ExecContext(ctx,
+			if _, err := tx.ExecContext(ctx,
 				fmt.Sprintf("INSERT INTO query_result_discoveries (query_id, result_id, rank) VALUES (%s,%s,%s)", r.db.ph(1), r.db.ph(2), r.db.ph(3)),
 				queryID, existingID, rank+1,
-			)
+			); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
 		}
 	}
 	qStatus := "completed"
 	if len(resp.Results) == 0 && len(resp.Failures) > 0 {
 		qStatus = "failed"
 	}
-	if _, err := tx.ExecContext(ctx,
-		fmt.Sprintf("UPDATE query_variants SET status = %s, result_count = %s, failure_count = %s, completed_at = %s WHERE id = %s",
+	if err := requireUpdate(tx.ExecContext(ctx,
+		fmt.Sprintf("UPDATE query_variants SET status = %s, result_count = %s, failure_count = %s, completed_at = %s WHERE id = %s AND status = 'running'",
 			r.db.ph(1), r.db.ph(2), r.db.ph(3), r.db.ph(4), r.db.ph(5)),
 		qStatus, len(resp.Results), len(resp.Failures), now, queryID,
-	); err != nil {
+	)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -560,42 +585,41 @@ func (r *ResearchRepository) ReconcileCancelledQueries(ctx context.Context) erro
 	return err
 }
 
-func (r *ResearchRepository) UpdateCurrentRound(ctx context.Context, researchID string, round int) error {
-	_, err := r.db.DB.ExecContext(ctx,
-		fmt.Sprintf("UPDATE research_tasks SET current_round = %s, updated_at = %s WHERE id = %s", r.db.ph(1), r.db.ph(2), r.db.ph(3)),
-		round, formatTime(time.Now().UTC()), researchID,
-	)
-	return err
-}
-
-func (r *ResearchRepository) UpdateSubQuestionCoverage(ctx context.Context, researchID string, covered map[string]bool) error {
-	rows, err := r.db.DB.QueryContext(ctx,
-		fmt.Sprintf("SELECT id FROM sub_questions WHERE research_id = %s", r.db.ph(1)), researchID,
-	)
+// FinishRound commits coverage and result events only while this round still owns the task.
+func (r *ResearchRepository) FinishRound(ctx context.Context, task domain.ResearchTask, covered map[string]bool, target domain.ResearchStatus, payload map[string]any) error {
+	if _, err := domain.Transition(domain.StatusRunning, target); err != nil {
+		return err
+	}
+	tx, err := r.db.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	ids := []string{}
-	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
+	defer tx.Rollback()
+	if err := requireUpdate(tx.ExecContext(ctx, fmt.Sprintf("UPDATE research_tasks SET current_round=current_round+1,status=%s,updated_at=%s WHERE id=%s AND status='running' AND current_round=%s", r.db.ph(1), r.db.ph(2), r.db.ph(3), r.db.ph(4)), string(target), formatTime(time.Now().UTC()), task.ID, task.CurrentRound)); err != nil {
+		return err
 	}
-	rows.Close()
-	for _, id := range ids {
+	for _, sq := range task.SubQuestions {
+		id := sq.ID
 		ok := covered[id]
 		unres := "[]"
 		if !ok {
 			b, _ := json.Marshal([]string{"本轮未找到足够的独立有效结果"})
 			unres = string(b)
 		}
-		_, _ = r.db.DB.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			fmt.Sprintf("UPDATE sub_questions SET completed = %s, unresolved_questions = %s WHERE id = %s", r.db.ph(1), r.db.ph(2), r.db.ph(3)),
 			ok, unres, id,
-		)
+		); err != nil {
+			return err
+		}
 	}
-	return nil
+	if err := r.appendEventTx(ctx, tx, task.ID, "RESULTS_MERGED", payload); err != nil {
+		return err
+	}
+	if err := r.appendEventTx(ctx, tx, task.ID, "STATUS_CHANGED", map[string]any{"from": "running", "to": string(target)}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *ResearchRepository) SearchSummary(ctx context.Context, researchID string) map[string]int {

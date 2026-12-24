@@ -3,11 +3,12 @@ package services
 import (
 	"context"
 	"fmt"
-"path/filepath"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"omnisearch/internal/config"
 	"omnisearch/internal/domain"
@@ -33,13 +34,14 @@ type ResearchRunReport struct {
 }
 
 type ResearchExecutionService struct {
-	repo       *storage.ResearchRepository
-	docs       *storage.DocumentRepository
-	search     *MultiSourceSearchService
-	acq        *DocumentAcquisitionService
-	rust       *rustcore.Client
-	queryConc  int
-	acqConc    int
+	active    sync.Map
+	repo      *storage.ResearchRepository
+	docs      *storage.DocumentRepository
+	search    *MultiSourceSearchService
+	acq       *DocumentAcquisitionService
+	rust      *rustcore.Client
+	queryConc int
+	acqConc   int
 }
 
 func NewResearchExecutionService(
@@ -128,7 +130,23 @@ func (s *ResearchExecutionService) PlanIfNeeded(ctx context.Context, researchID 
 	return s.repo.ApplyPlan(ctx, researchID, origLang, []domain.SubQuestion{sq}, queries)
 }
 
+func (s *ResearchExecutionService) Cancel(ctx context.Context, id string) (domain.ResearchTask, error) {
+	task, err := s.repo.ChangeStatus(ctx, id, domain.StatusCancelled, nil)
+	if err == nil {
+		if stop, ok := s.active.Load(id); ok {
+			stop.(context.CancelFunc)()
+		}
+	}
+	return task, err
+}
+
 func (s *ResearchExecutionService) Execute(ctx context.Context, researchID string) (ResearchRunReport, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if _, busy := s.active.LoadOrStore(researchID, cancel); busy {
+		return ResearchRunReport{}, fmt.Errorf("research already running")
+	}
+	defer s.active.Delete(researchID)
 	task, err := s.repo.Get(ctx, researchID)
 	if err != nil {
 		return ResearchRunReport{}, err
@@ -157,33 +175,34 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 	}
 	pending := []domain.QueryVariant{}
 	for _, q := range queries {
-		if q.Status != "completed" && q.Status != "cancelled" {
+		// A query can have both usable results and a failed source.
+		if q.Status != "cancelled" && (q.Status != "completed" || q.FailureCount > 0) {
 			pending = append(pending, q)
 		}
 	}
 
-	sem := make(chan struct{}, s.queryConc)
-	var wg sync.WaitGroup
+	group, qctx := errgroup.WithContext(ctx)
+	group.SetLimit(s.queryConc)
 	var mu sync.Mutex
 	executed := 0
 	failures := []map[string]any{}
-	for _, q := range pending {
-		if ctx.Err() != nil {
+	for _, qv := range pending {
+		if qctx.Err() != nil {
 			break
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(qv domain.QueryVariant) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			_ = s.repo.MarkQueryStarted(ctx, qv.ID)
-			resp := s.search.Search(ctx, domain.QuickSearchCommand{
+		group.Go(func() error {
+			if err := s.repo.MarkQueryStarted(qctx, qv.ID); err != nil {
+				return err
+			}
+			resp := s.search.Search(qctx, domain.QuickSearchCommand{
 				Query:               qv.Query,
 				Sources:             qv.Sources,
 				Language:            qv.Language,
 				MaxResultsPerSource: task.Budget.MaxResultsPerSource,
 			})
-			_ = s.repo.PersistSearchResponse(ctx, qv.ID, resp)
+			if err := s.repo.PersistSearchResponse(qctx, qv.ID, resp); err != nil {
+				return err
+			}
 			mu.Lock()
 			executed++
 			for _, f := range resp.Failures {
@@ -192,9 +211,15 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 				})
 			}
 			mu.Unlock()
-		}(q)
+			return nil
+		})
 	}
-	wg.Wait()
+	if err := group.Wait(); err != nil {
+		return ResearchRunReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ResearchRunReport{}, err
+	}
 
 	// Fetch top acquisition candidates concurrently within budget.
 	fetchedCount := 0
@@ -204,7 +229,10 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 		if limit > 12 {
 			limit = 12
 		}
-		cands, _ := s.repo.AcquisitionCandidates(ctx, researchID, limit)
+		cands, err := s.repo.AcquisitionCandidates(ctx, researchID, limit)
+		if err != nil {
+			return ResearchRunReport{}, err
+		}
 		asem := make(chan struct{}, s.acqConc)
 		var awg sync.WaitGroup
 		for _, c := range cands {
@@ -218,24 +246,32 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 			go func(targetURL, resultID string) {
 				defer awg.Done()
 				defer func() { <-asem }()
+				if ctx.Err() != nil {
+					return
+				}
 				doc, ferr := s.acq.Fetch(ctx, AcquisitionRequest{URL: targetURL, UseBrowserFallback: boolPtr(false)})
+				if ferr == nil {
+					_, ferr = s.docs.Store(ctx, doc, researchID, resultID)
+				}
 				if ferr != nil {
 					mu.Lock()
 					acqFailures = append(acqFailures, map[string]any{"url": targetURL, "error": ferr.Error()})
 					mu.Unlock()
 					return
 				}
-				if _, serr := s.docs.Store(ctx, doc, researchID, resultID); serr == nil {
-					mu.Lock()
-					fetchedCount++
-					mu.Unlock()
-				}
+
+				mu.Lock()
+				fetchedCount++
+				mu.Unlock()
 			}(uStr, resID)
 		}
 		awg.Wait()
 	}
 
-	cov, _ := s.repo.EvidenceCoverage(ctx, researchID)
+	cov, err := s.repo.EvidenceCoverage(ctx, researchID)
+	if err != nil {
+		return ResearchRunReport{}, err
+	}
 	coveredMap := map[string]bool{}
 	allChannels := map[string]bool{}
 	for sqID, entry := range cov {
@@ -246,9 +282,6 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 			allChannels[ch] = true
 		}
 	}
-	_ = s.repo.UpdateSubQuestionCoverage(ctx, researchID, coveredMap)
-	_ = s.repo.UpdateCurrentRound(ctx, researchID, task.CurrentRound+1)
-
 	issues := []string{}
 	if !allChannels["api"] {
 		issues = append(issues, "missing_api_channel")
@@ -264,18 +297,20 @@ func (s *ResearchExecutionService) Execute(ctx context.Context, researchID strin
 	}
 	passed := len(issues) == 0
 	summary := s.repo.SearchSummary(ctx, researchID)
-	_ = s.repo.RecordEvent(ctx, researchID, "RESULTS_MERGED", map[string]any{
+	payload := map[string]any{
 		"quality_gate_passed":         passed,
 		"quality_issues":              issues,
 		"source_failure_breakdown":    failures,
 		"acquisition_failure_details": acqFailures,
 		"documents_fetched":           fetchedCount,
-	})
+	}
 	finalStatus := domain.StatusCompleted
 	if !passed {
 		finalStatus = domain.StatusPartial
 	}
-	_, _ = s.repo.ChangeStatus(ctx, researchID, finalStatus, nil)
+	if err := s.repo.FinishRound(ctx, task, coveredMap, finalStatus, payload); err != nil {
+		return ResearchRunReport{}, err
+	}
 	return ResearchRunReport{
 		ResearchID:       researchID,
 		Status:           string(finalStatus),
@@ -436,7 +471,7 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		settings.SearchAPITimeoutSeconds, settings.SearchBrowserTimeoutSeconds,
 		settings.SearchCacheTTLSeconds, settings.SearchCacheMaxEntries, settings.BrowserGlobalConcurrency,
 	)
-	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, firecrawl, rustClient, filepath.Join(settings.ChromeUserDataDir,"acquisition"), settings.EgoFallbackEnabled)
+	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, firecrawl, rustClient, filepath.Join(settings.ChromeUserDataDir, "acquisition"), settings.EgoFallbackEnabled)
 	mapper := NewSiteMapper(safeHTTP, firecrawl, rustClient)
 	crawler := NewSiteCrawler(acqSvc, docs)
 	extractor := NewStructuredExtractionService(acqSvc, docs, rustClient, NewModelGateway(settings.ModelBaseURL, settings.ModelName, settings.ModelAPIKey))

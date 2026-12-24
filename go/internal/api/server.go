@@ -312,7 +312,13 @@ func (s *Server) handleGetResult(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) transition(w http.ResponseWriter, r *http.Request, target domain.ResearchStatus) {
-	task, err := s.rt.Repository.ChangeStatus(r.Context(), r.PathValue("research_id"), target, nil)
+	var task domain.ResearchTask
+	var err error
+	if target == domain.StatusCancelled {
+		task, err = s.rt.Research.Cancel(r.Context(), r.PathValue("research_id"))
+	} else {
+		task, err = s.rt.Repository.ChangeStatus(r.Context(), r.PathValue("research_id"), target, nil)
+	}
 	if errors.Is(err, storage.ErrResearchNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"detail": "research task not found"})
 		return

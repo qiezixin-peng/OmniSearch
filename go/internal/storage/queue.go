@@ -65,6 +65,29 @@ func (q *JobQueue) Enqueue(ctx context.Context, jobType string, payload map[stri
 	return id, nil
 }
 
+// ContinueResearch checks the round and task state in the same statement that queues the job.
+func (q *JobQueue) ContinueResearch(ctx context.Context, id string, round int) (string, error) {
+	key := fmt.Sprintf("research-cont:%s:%d", id, round)
+	payload, err := json.Marshal(map[string]string{"research_id": id})
+	if err != nil {
+		return "", err
+	}
+	now := formatTime(time.Now().UTC())
+	lock := ""
+	if q.db.Dialect == DialectPostgres {
+		lock = " FOR UPDATE"
+	}
+	var jobID string
+	err = q.db.DB.QueryRowContext(ctx, fmt.Sprintf("INSERT INTO worker_jobs (id,job_type,payload,status,idempotency_key,fencing_token,attempts,created_at,updated_at) "+
+		"SELECT %s,'research',%s,'queued',%s,0,0,%s,%s FROM research_tasks WHERE id=%s AND status='partial' AND current_round=%s%s "+
+		"ON CONFLICT(idempotency_key) DO UPDATE SET idempotency_key=excluded.idempotency_key RETURNING id",
+		q.db.ph(1), q.db.ph(2), q.db.ph(3), q.db.ph(4), q.db.ph(5), q.db.ph(6), q.db.ph(7), lock), uuid.NewString(), string(payload), key, now, now, id, round).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("research is no longer partial in this round")
+	}
+	return jobID, err
+}
+
 func (q *JobQueue) Claim(ctx context.Context, workerID string, leaseSeconds int) (*JobLease, error) {
 	now := time.Now().UTC()
 	nowStr := formatTime(now)
