@@ -405,3 +405,8 @@ regressions:
       - go/internal/services/worker*.go
       - go/internal/services/research.go
       - go/internal/storage/**
+  - id: go-document-get-disconnect
+    suite: unit_go_daemon
+    description: Bound document GET disconnect recovery and preserve cancellation and timeout behavior
+    trigger_paths:
+      - go/internal/fetchers/http*.go

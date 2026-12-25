@@ -54,7 +54,7 @@ func (f *SafeHTTPFetcher) Fetch(ctx context.Context, req FetchRequest) (FetchedD
 	}
 	hReq.Header.Set("User-Agent", f.UserAgent)
 	hReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8")
-	resp, err := client.Do(hReq)
+	resp, err := doDocumentGET(client, hReq)
 	if err != nil {
 		return FetchedDocument{}, err
 	}
@@ -93,4 +93,18 @@ func (f *SafeHTTPFetcher) Fetch(ctx context.Context, req FetchRequest) (FetchedD
 		doc.Markdown = string(body)
 	}
 	return doc, nil
+}
+
+// Retry a dropped connection only before headers arrive. Both attempts share
+// the original deadline, public-address dialer and redirect checks.
+func doDocumentGET(client *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := client.Do(req)
+	if resp != nil || req.Method != http.MethodGet || req.Body != nil ||
+		(!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+		return resp, err
+	}
+	if ctxErr := req.Context().Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	return client.Do(req.Clone(req.Context()))
 }
