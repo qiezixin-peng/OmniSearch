@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,11 +15,25 @@ import (
 	"time"
 )
 
-var dohEndpoints = []string{
-	"https://dns.alidns.com/resolve",
-	"https://doh.pub/resolve",
+var globalDoH = []string{
 	"https://dns.google/resolve",
 	"https://cloudflare-dns.com/dns-query",
+}
+
+var dohEndpoints = append([]string{
+	"https://dns.alidns.com/resolve",
+	"https://doh.pub/resolve",
+}, globalDoH...)
+
+// Some regional resolvers return unrelated public IPs for these providers.
+// Never cache those answers as connection targets when proxy DNS uses fake IPs.
+func resolversFor(host string) []string {
+	for _, domain := range []string{"wikipedia.org", "wikimedia.org", "google.com", "google.co.jp", "google.com.hk"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return globalDoH
+		}
+	}
+	return dohEndpoints
 }
 
 const (
@@ -74,8 +89,9 @@ var (
 	dohHits   int64
 	dohMisses int64
 	dohClient = &http.Client{
-		Timeout:   4 * time.Second,
-		Transport: &http.Transport{Proxy: nil},
+		Timeout:       4 * time.Second,
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 )
 
@@ -217,6 +233,10 @@ func publicAddresses(ctx context.Context, host string) ([]string, error) {
 }
 
 func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
+	return resolveWithClient(ctx, hostname, dohClient)
+}
+
+func resolveWithClient(ctx context.Context, hostname string, client *http.Client) ([]string, error) {
 	key := strings.ToLower(strings.TrimSuffix(hostname, "."))
 	now := time.Now()
 
@@ -234,6 +254,7 @@ func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
 	dohMu.Unlock()
 
 	type dohResponse struct {
+		Status int
 		Answer []struct {
 			Type int    `json:"type"`
 			Data string `json:"data"`
@@ -241,7 +262,10 @@ func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
 	}
 	var lastErr error
 	for _, kind := range []string{"A", "AAAA"} {
-		for _, endpoint := range dohEndpoints {
+		for _, endpoint := range resolversFor(key) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			reqURL := fmt.Sprintf("%s?name=%s&type=%s", endpoint, url.QueryEscape(hostname), kind)
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 			if err != nil {
@@ -249,22 +273,26 @@ func resolveDoH(ctx context.Context, hostname string) ([]string, error) {
 				continue
 			}
 			req.Header.Set("Accept", "application/dns-json")
-			resp, err := dohClient.Do(req)
+			resp, err := client.Do(req)
 			if err != nil {
 				lastErr = err
 				continue
 			}
 			var payload dohResponse
-			decErr := json.NewDecoder(resp.Body).Decode(&payload)
+			decErr := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload)
 			status := resp.StatusCode
 			_ = resp.Body.Close()
-			if status < 200 || status >= 300 || decErr != nil {
-				lastErr = fmt.Errorf("DoH status=%d err=%v", status, decErr)
+			if status < 200 || status >= 300 || decErr != nil || payload.Status != 0 {
+				lastErr = fmt.Errorf("DoH HTTP=%d DNS=%d err=%v", status, payload.Status, decErr)
 				continue
 			}
 			ips := make([]string, 0, len(payload.Answer))
 			for _, ans := range payload.Answer {
 				if (ans.Type == 1 || ans.Type == 28) && ans.Data != "" {
+					addr, parseErr := netip.ParseAddr(ans.Data)
+					if parseErr != nil || !IsGlobalIP(addr) {
+						return nil, &UnsafeURLError{Message: "non-public address in DNS response"}
+					}
 					ips = append(ips, ans.Data)
 				}
 			}

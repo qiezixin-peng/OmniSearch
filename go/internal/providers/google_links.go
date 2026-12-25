@@ -93,6 +93,27 @@ func googleLink(ctx context.Context, c *http.Client, parser redirectParser, base
 }
 
 func resolveGoogleLinks(ctx context.Context, items []rustcore.SERPRecord, limit int, base, proxy string, parser redirectParser) {
+	items = items[:min(len(items), max(1, limit))]
+	pending := false
+	for _, item := range items {
+		if strings.HasPrefix(item.URL, "/goto?") {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	// Resolve the shared Google host once before starting the short per-link
+	// deadlines. A cold proxy DNS cache should not fan out one query per link.
+	if proxy == "" {
+		u, err := url.Parse(base)
+		if err != nil || !googleHost(u.Hostname()) || security.ValidatePublicURL(ctx, base) != nil {
+			return
+		}
+	}
 	transport := &http.Transport{DialContext: security.DialPublic, ForceAttemptHTTP2: true}
 	if proxy != "" {
 		p, err := url.Parse(proxy)
@@ -104,11 +125,9 @@ func resolveGoogleLinks(ctx context.Context, items []rustcore.SERPRecord, limit 
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: 3 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
-	for i := range min(len(items), max(1, limit)) {
+	for i := range items {
 		if !strings.HasPrefix(items[i].URL, "/goto?") {
 			continue
 		}

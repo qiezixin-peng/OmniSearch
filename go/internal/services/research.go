@@ -259,7 +259,7 @@ func (s *ResearchExecutionService) execute(ctx context.Context, researchID strin
 				if ctx.Err() != nil {
 					return
 				}
-				doc, ferr := s.acq.Fetch(ctx, AcquisitionRequest{URL: targetURL, UseBrowserFallback: boolPtr(false)})
+				doc, ferr := s.acq.Fetch(ctx, AcquisitionRequest{URL: targetURL, UseBrowserFallback: boolPtr(false), RespectRobotsTxt: true})
 				if ferr == nil {
 					_, ferr = s.docs.Store(ctx, doc, researchID, resultID)
 				}

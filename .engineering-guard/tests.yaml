@@ -410,3 +410,10 @@ regressions:
     description: Bound document GET disconnect recovery and preserve cancellation and timeout behavior
     trigger_paths:
       - go/internal/fetchers/http*.go
+  - id: go-provider-dns-routing
+    suite: unit_go_daemon
+    description: Check provider DNS selection, fallback, address validation and cache isolation
+    trigger_paths:
+      - go/internal/security/**
+      - go/internal/providers/google_links*.go
+      - go/internal/services/research.go
