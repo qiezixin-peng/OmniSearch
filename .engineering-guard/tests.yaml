@@ -417,3 +417,11 @@ regressions:
       - go/internal/security/**
       - go/internal/providers/google_links*.go
       - go/internal/services/research.go
+  - id: go-wikipedia-response
+    suite: unit_go_daemon
+    description: Separate MediaWiki API failures, bounded retries and uncached valid empty pages in diagnostics
+    trigger_paths:
+      - go/internal/providers/wikipedia*.go
+      - go/internal/providers/api_sources.go
+      - go/internal/services/search*.go
+      - go/internal/storage/telemetry.go

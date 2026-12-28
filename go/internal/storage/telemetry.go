@@ -82,6 +82,7 @@ func (r *ProviderTelemetryRepository) Report(ctx context.Context, hours, limit i
 		fmt.Sprintf(`SELECT source_id,
 			COUNT(*) AS attempts,
 			SUM(CASE WHEN outcome = 'success' THEN 1 ELSE 0 END) AS successes,
+			SUM(CASE WHEN outcome = 'empty' THEN 1 ELSE 0 END) AS empty_attempts,
 			SUM(CASE WHEN outcome = 'failure' THEN 1 ELSE 0 END) AS failures,
 			SUM(CASE WHEN outcome = 'recovered' THEN 1 ELSE 0 END) AS recoveries,
 			SUM(CASE WHEN outcome = 'circuit_skip' THEN 1 ELSE 0 END) AS circuit_skips,
@@ -99,9 +100,9 @@ func (r *ProviderTelemetryRepository) Report(ctx context.Context, hours, limit i
 	sources := []map[string]any{}
 	for sourceRows.Next() {
 		var sid string
-		var attempts, successes, failures, recoveries, skips int64
+		var attempts, successes, empty, failures, recoveries, skips int64
 		var avgLat float64
-		if err := sourceRows.Scan(&sid, &attempts, &successes, &failures, &recoveries, &skips, &avgLat); err != nil {
+		if err := sourceRows.Scan(&sid, &attempts, &successes, &empty, &failures, &recoveries, &skips, &avgLat); err != nil {
 			return nil, err
 		}
 		primaryRate, effectiveRate := 0.0, 0.0
@@ -112,6 +113,7 @@ func (r *ProviderTelemetryRepository) Report(ctx context.Context, hours, limit i
 		sources = append(sources, map[string]any{
 			"source_id":                 sid,
 			"attempts":                  attempts,
+			"empty_attempts":            empty,
 			"successes":                 successes,
 			"recovered_attempts":        recoveries,
 			"failed_attempts":           failures,
@@ -125,7 +127,8 @@ func (r *ProviderTelemetryRepository) Report(ctx context.Context, hours, limit i
 	codeRows, err := r.db.DB.QueryContext(ctx,
 		fmt.Sprintf(`SELECT source_id, COALESCE(code, 'UNKNOWN'), COUNT(*) AS cnt
 			FROM provider_attempts
-			WHERE occurred_at >= %s AND outcome != 'success'
+			WHERE occurred_at >= %s AND outcome NOT IN ('success','empty')
+			AND NOT (outcome = 'recovered' AND COALESCE(code, '') = 'RETRY_SUCCEEDED')
 			GROUP BY source_id, code
 			ORDER BY cnt DESC`, r.db.ph(1)),
 		since,

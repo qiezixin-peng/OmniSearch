@@ -126,7 +126,9 @@ func (s *MultiSourceSearchService) searchCached(ctx context.Context, sid string,
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			s.remember(key, oc, caps.Channel == domain.ChannelBrowser)
+			if sid != "wikipedia" || len(oc.records) > 0 || oc.failure != nil {
+				s.remember(key, oc, caps.Channel == domain.ChannelBrowser)
+			}
 			return oc, nil
 		})
 		select {

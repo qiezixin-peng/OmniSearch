@@ -417,7 +417,15 @@ func (s *MultiSourceSearchService) searchUncached(ctx context.Context, sourceID 
 	st.lastError = ""
 	st.lastSuccessAt = &now
 	st.mu.Unlock()
-	s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), "success", cmd, "", "", false, latMS, len(records))
+	outcome, code, message := "success", "", ""
+	if sourceID == "wikipedia" {
+		if len(records) == 0 {
+			outcome, code, message = "empty", "NO_RESULTS", "Wikipedia returned no matches on this page"
+		} else if reason, ok := records[0].RawPayload["retry_reason"].(string); ok {
+			outcome, code, message = "recovered", "RETRY_SUCCEEDED", reason
+		}
+	}
+	s.recordAttempt(ctx, sourceID, caps.AdapterID, string(caps.Channel), outcome, cmd, code, message, false, latMS, len(records))
 	return searchOutcome{records: records}
 }
 
