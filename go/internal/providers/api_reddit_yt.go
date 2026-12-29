@@ -30,7 +30,7 @@ type RedditOAuthAdapter struct {
 
 func NewRedditOAuthAdapter(clientID, clientSecret, userAgent string, fallback ProviderAdapter) *RedditOAuthAdapter {
 	if userAgent == "" {
-		userAgent = "OmniSearch/0.5.1 research engine"
+		userAgent = "OmniSearch/0.5.2 research engine"
 	}
 	return &RedditOAuthAdapter{
 		clientID:     clientID,
@@ -255,7 +255,7 @@ type YouTubeDataAPIAdapter struct {
 }
 
 func NewYouTubeDataAPIAdapter(apiKey string, fallback ProviderAdapter) *YouTubeDataAPIAdapter {
-	return &YouTubeDataAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), apiKey: apiKey, fallback: fallback}
+	return &YouTubeDataAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.2", 12*time.Second, false, 2, nil), apiKey: apiKey, fallback: fallback}
 }
 func (a *YouTubeDataAPIAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("youtube", "youtube_data_api", domain.CategoryWeb, domain.ChannelAPI, "youtube_data_api_v3", []string{"video", "channel", "first_party_statement"}, true, true, false, 2, domain.ReliabilityCredentialedAPI)

@@ -25,7 +25,7 @@ type HTTPHelper struct {
 
 func NewHTTPHelper(ua string, timeout time.Duration, trustEnv bool, maxAttempts int, fallbackProxy func() string) *HTTPHelper {
 	if ua == "" {
-		ua = "OmniSearch/0.5.1"
+		ua = "OmniSearch/0.5.2"
 	}
 	if timeout <= 0 {
 		timeout = 12 * time.Second
