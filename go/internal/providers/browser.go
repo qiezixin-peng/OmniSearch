@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -150,7 +151,7 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		}
 		if a.sourceID == "google" {
 			// Wait for search content, not the full page and unrelated resources.
-			freq.WaitSelector = "a h3, #search, #rso"
+			freq.WaitSelector = googleReadySelector
 			freq.WaitAfterLoadMS = 300
 			freq.TimeoutMS = 14000
 			freq.CDPNewContext = true
@@ -183,6 +184,11 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		}
 		if err != nil {
 			return nil, err
+		}
+		if a.sourceID == "google" {
+			if failure := googleAccessFailure(doc); failure != nil {
+				return nil, failure
+			}
 		}
 		body := doc.RawHTML
 		if body == "" {
@@ -244,7 +250,6 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		plan = append(plan, attempt{"safe_http", urls[0], fetchers.ModeHTTP})
 	}
 	if a.sourceID == "google" && a.deps.Sidecar.Configured() {
-		// Match the two regional attempts used by the Python provider.
 		for _, target := range urls {
 			plan = append(plan, attempt{"scrapling_chrome", target, fetchers.ModeChromeManaged})
 		}
@@ -268,6 +273,10 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 		res, err := tryFetch(at.engine, at.target, at.mode)
 		if err == nil {
 			return res, nil
+		}
+		if failure, ok := err.(*ProviderError); a.sourceID == "google" && ok {
+			// Never retry another route or region on an explicit access gate.
+			return nil, failure
 		}
 		lastErr = err
 		failedAttempts = append(failedAttempts, fmt.Sprintf("%s: %s", at.engine, err.Error()))
@@ -299,6 +308,9 @@ func (a *BrowserAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 
 	if lastErr == nil {
 		return nil, NewProviderError("BACKEND_UNAVAILABLE", "no browser backend available", true)
+	}
+	if a.sourceID == "google" && errors.Is(lastErr, fetchers.ErrSidecarTimeout) {
+		return nil, NewProviderError("TIMEOUT", "Google browser fetch timed out", true)
 	}
 	return nil, NewProviderError("BROWSER_ERROR", lastErr.Error(), true)
 }

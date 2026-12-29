@@ -375,6 +375,12 @@ suites:
     canonical_platform: windows
 
 regressions:
+  - id: google-video-embed-latency
+    suite: unit_fetchers
+    description: Scope slow video embed filtering to lightweight Google results and isolate pooled sessions
+    trigger_paths:
+      - src/omnisearch/fetchers/scrapling_options.py
+      - tests/fetchers/test_scrapling.py
   - id: browser-gpu-and-idle-reaper
     suite: unit_fetchers
     description: Ensure headless browser GPU flag sanitization, post-fetch page cleanup, and active idle reaping remain intact
@@ -388,6 +394,8 @@ regressions:
     trigger_paths:
       - go/internal/services/search*.go
       - go/internal/providers/browser.go
+      - go/internal/providers/google_page*.go
+      - go/internal/fetchers/sidecar*.go
       - go/internal/providers/google_links*.go
       - go/internal/providers/api_http*.go
       - go/internal/rustcore/client.go

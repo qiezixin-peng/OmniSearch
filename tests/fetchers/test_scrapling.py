@@ -434,3 +434,35 @@ async def test_scrapling_bloat_flags_opt_in_and_timeout_reuses_alive_session(tmp
         await fetcher.fetch(req)
     assert state["closed"] == 1
     await fetcher.aclose()
+
+
+def test_google_video_embeds_are_scoped_to_lightweight_search(tmp_path) -> None:
+    from omnisearch.fetchers.scrapling_options import (
+        build_browser_options,
+        build_session_fetch_kwargs,
+        build_session_key,
+    )
+
+    def request(url: str, light: bool = True) -> FetchRequest:
+        return FetchRequest(
+            url=url,
+            mode=FetchMode.CHROME_MANAGED,
+            chrome_user_data_dir=str(tmp_path / "profile"),
+            disable_resources=light,
+            blocked_domains=("example.org",),
+        )
+
+    for host in ("www.google.com", "www.google.co.jp"):
+        url = f"https://{host}/search?q=video"
+        search = request(url)
+        expected = {"example.org", "youtube.com", "youtube-nocookie.com"}
+        assert build_browser_options(search, None)["blocked_domains"] == expected
+        assert build_session_fetch_kwargs(search)["blocked_domains"] == expected
+        assert build_session_key(search, None) != build_session_key(request(url, False), None)
+    for other in (
+        request(url, False),
+        request("https://www.google.com/maps"),
+        request("https://www.google.com.example.org/search"),
+        request("https://www.youtube.com/search"),
+    ):
+        assert build_session_fetch_kwargs(other)["blocked_domains"] == {"example.org"}

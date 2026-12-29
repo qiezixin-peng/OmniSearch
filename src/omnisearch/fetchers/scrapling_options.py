@@ -47,6 +47,19 @@ def sanitize_browser_args(
     return sanitized
 
 
+def _blocked_domains(request: FetchRequest) -> set[str]:
+    domains = set(request.blocked_domains)
+    # Scrapling waits for the load event even with load_dom=False. A video
+    # iframe can hold it open long after the organic results are available.
+    if (
+        request.disable_resources
+        and request.url.host in {"www.google.co.jp", "www.google.com"}
+        and request.url.path == "/search"
+    ):
+        domains.update(("youtube.com", "youtube-nocookie.com"))
+    return domains
+
+
 def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
     options: dict[str, Any] = {
         "timeout": request.timeout_ms,
@@ -74,8 +87,8 @@ def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
     }
     if request.load_dom is False:
         options["load_dom"] = False
-    if request.blocked_domains:
-        options["blocked_domains"] = set(request.blocked_domains)
+    if domains := _blocked_domains(request):
+        options["blocked_domains"] = domains
     return options
 
 
@@ -91,8 +104,8 @@ def build_session_fetch_kwargs(request: FetchRequest) -> dict[str, Any]:
     }
     if request.load_dom is False:
         kwargs["load_dom"] = False
-    if request.blocked_domains:
-        kwargs["blocked_domains"] = set(request.blocked_domains)
+    if domains := _blocked_domains(request):
+        kwargs["blocked_domains"] = domains
     return kwargs
 
 
@@ -102,6 +115,7 @@ def build_session_key(request: FetchRequest, proxy: Any) -> tuple[Any, ...]:
     return (
         profile,
         proxy_key,
+        tuple(sorted(_blocked_domains(request))),
         request.locale or "",
         bool(request.headless),
         bool(request.hide_canvas),

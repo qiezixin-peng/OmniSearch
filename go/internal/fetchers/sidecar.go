@@ -21,6 +21,8 @@ import (
 	"omnisearch/internal/jobobject"
 )
 
+var ErrSidecarTimeout = errors.New("sidecar fetch timed out")
+
 type StealthSidecarClient struct {
 	mu          sync.Mutex
 	disabled    bool
@@ -217,6 +219,12 @@ func (s *StealthSidecarClient) Fetch(ctx context.Context, backend string, req Fe
 	defer resp.Body.Close()
 	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 40*1024*1024))
 	if resp.StatusCode >= 400 {
+		var failure struct {
+			Code string `json:"error_code"`
+		}
+		if resp.StatusCode == http.StatusBadGateway && json.Unmarshal(respBytes, &failure) == nil && failure.Code == "FETCH_TIMEOUT" {
+			return FetchedDocument{}, ErrSidecarTimeout
+		}
 		return FetchedDocument{}, fmt.Errorf("sidecar HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 	var out struct {
