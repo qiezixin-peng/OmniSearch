@@ -41,7 +41,7 @@ type GitHubAdapter struct {
 
 func NewGitHubAdapter(token string, fallback func() string) *GitHubAdapter {
 	return &GitHubAdapter{
-		http:  NewHTTPHelper("OmniSearch/0.5.0 GitHub research client", 8*time.Second, true, 2, fallback),
+		http:  NewHTTPHelper("OmniSearch/0.5.1 GitHub research client", 8*time.Second, true, 2, fallback),
 		token: token,
 	}
 }
@@ -156,7 +156,7 @@ type ArxivAdapter struct {
 
 func NewArxivAdapter(indexFallback ProviderAdapter, fallbackProxy func() string) *ArxivAdapter {
 	return &ArxivAdapter{
-		http:          NewHTTPHelper("OmniSearch/0.5.0 arXiv research client", 7*time.Second, true, 1, fallbackProxy),
+		http:          NewHTTPHelper("OmniSearch/0.5.1 arXiv research client", 7*time.Second, true, 1, fallbackProxy),
 		indexFallback: indexFallback,
 	}
 }
@@ -295,9 +295,9 @@ type CrossrefAdapter struct {
 
 func NewCrossrefAdapter(politeEmail string) *CrossrefAdapter {
 	email := strings.TrimSpace(politeEmail)
-	ua := "OmniSearch/0.5.0"
+	ua := "OmniSearch/0.5.1"
 	if email != "" {
-		ua = fmt.Sprintf("OmniSearch/0.5.0 (mailto:%s)", email)
+		ua = fmt.Sprintf("OmniSearch/0.5.1 (mailto:%s)", email)
 	}
 	return &CrossrefAdapter{http: NewHTTPHelper(ua, 8*time.Second, false, 2, nil), politeEmail: email}
 }
@@ -409,9 +409,9 @@ type OpenAlexAdapter struct {
 
 func NewOpenAlexAdapter(apiKey, politeEmail string) *OpenAlexAdapter {
 	email := strings.TrimSpace(politeEmail)
-	ua := "OmniSearch/0.5.0"
+	ua := "OmniSearch/0.5.1"
 	if email != "" {
-		ua = fmt.Sprintf("OmniSearch/0.5.0 (mailto:%s)", email)
+		ua = fmt.Sprintf("OmniSearch/0.5.1 (mailto:%s)", email)
 	}
 	return &OpenAlexAdapter{http: NewHTTPHelper(ua, 12*time.Second, false, 2, nil), apiKey: apiKey, politeEmail: email}
 }
@@ -503,7 +503,7 @@ func (a *OpenAlexAdapter) Search(ctx context.Context, req domain.SearchRequest) 
 type MdnDocsAdapter struct{ http *HTTPHelper }
 
 func NewMdnDocsAdapter(fallback func() string) *MdnDocsAdapter {
-	return &MdnDocsAdapter{http: NewHTTPHelper("OmniSearch/0.5.0 MDN Web Docs client", 10*time.Second, true, 2, fallback)}
+	return &MdnDocsAdapter{http: NewHTTPHelper("OmniSearch/0.5.1 MDN Web Docs client", 10*time.Second, true, 2, fallback)}
 }
 func (a *MdnDocsAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("mdn", "mdn_api", domain.CategoryDocumentation, domain.ChannelAPI, "mdn_search_api", []string{"documentation", "reference", "web_standards", "api_docs"}, false, false, false, 3, domain.ReliabilityPublicAPI)
@@ -567,7 +567,7 @@ func (a *MdnDocsAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 type StackExchangeAdapter struct{ http *HTTPHelper }
 
 func NewStackExchangeAdapter() *StackExchangeAdapter {
-	return &StackExchangeAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &StackExchangeAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *StackExchangeAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("stack_exchange", "stack_exchange_api", domain.CategoryCommunity, domain.ChannelAPI, "stack_exchange", []string{"question", "answer", "tag"}, false, true, false, 2, domain.ReliabilityPublicAPI)
@@ -625,7 +625,7 @@ type GitLabAdapter struct {
 }
 
 func NewGitLabAdapter(token string) *GitLabAdapter {
-	return &GitLabAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil), token: token}
+	return &GitLabAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), token: token}
 }
 func (a *GitLabAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("gitlab", "gitlab_api", domain.CategoryCode, domain.ChannelAPI, "gitlab", []string{"repository"}, false, false, false, 2, domain.ReliabilityPublicAPI)
@@ -684,7 +684,7 @@ func (a *GitLabAdapter) Search(ctx context.Context, req domain.SearchRequest) ([
 type HackerNewsAdapter struct{ http *HTTPHelper }
 
 func NewHackerNewsAdapter() *HackerNewsAdapter {
-	return &HackerNewsAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &HackerNewsAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *HackerNewsAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("hacker_news", "hacker_news_algolia", domain.CategoryCommunity, domain.ChannelAPI, "hn_algolia", []string{"story", "comment", "author"}, false, true, false, 3, domain.ReliabilityPublicAPI)
@@ -740,7 +740,7 @@ func (a *HackerNewsAdapter) Search(ctx context.Context, req domain.SearchRequest
 type BlueskyAdapter struct{ http *HTTPHelper }
 
 func NewBlueskyAdapter() *BlueskyAdapter {
-	return &BlueskyAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &BlueskyAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *BlueskyAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("bluesky", "bluesky_public_api", domain.CategoryCommunity, domain.ChannelAPI, "atproto_public_api", []string{"post", "author", "conversation"}, false, false, false, 2, domain.ReliabilityPublicAPI)
@@ -816,7 +816,7 @@ func (a *BlueskyAdapter) Search(ctx context.Context, req domain.SearchRequest) (
 type HuggingFaceAdapter struct{ http *HTTPHelper }
 
 func NewHuggingFaceAdapter() *HuggingFaceAdapter {
-	return &HuggingFaceAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &HuggingFaceAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *HuggingFaceAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("huggingface", "huggingface_hub_api", domain.CategoryCode, domain.ChannelAPI, "huggingface_hub", []string{"model", "repository", "model_card"}, false, false, false, 3, domain.ReliabilityPublicAPI)
@@ -874,7 +874,7 @@ func (a *HuggingFaceAdapter) Search(ctx context.Context, req domain.SearchReques
 type EuropePmcAdapter struct{ http *HTTPHelper }
 
 func NewEuropePmcAdapter() *EuropePmcAdapter {
-	return &EuropePmcAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &EuropePmcAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *EuropePmcAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("europe_pmc", "europe_pmc_api", domain.CategoryAcademic, domain.ChannelAPI, "europe_pmc", []string{"paper", "biomedical", "full_text", "citation"}, false, true, false, 3, domain.ReliabilityPublicAPI)
@@ -961,7 +961,7 @@ func (a *EuropePmcAdapter) Search(ctx context.Context, req domain.SearchRequest)
 type InternetArchiveAdapter struct{ http *HTTPHelper }
 
 func NewInternetArchiveAdapter() *InternetArchiveAdapter {
-	return &InternetArchiveAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil)}
+	return &InternetArchiveAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil)}
 }
 func (a *InternetArchiveAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("internet_archive", "internet_archive_api", domain.CategoryWeb, domain.ChannelAPI, "internet_archive_advanced_search", []string{"archive", "historical_document", "media", "metadata"}, false, false, false, 2, domain.ReliabilityPublicAPI)
@@ -1049,7 +1049,7 @@ type CoreAdapter struct {
 }
 
 func NewCoreAdapter(apiKey string) *CoreAdapter {
-	return &CoreAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil), apiKey: apiKey}
+	return &CoreAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), apiKey: apiKey}
 }
 func (a *CoreAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("core", "core_api", domain.CategoryAcademic, domain.ChannelAPI, "core", []string{"paper", "full_text"}, true, false, false, 2, domain.ReliabilityCredentialedAPI)
@@ -1119,7 +1119,7 @@ type SemanticScholarAdapter struct {
 }
 
 func NewSemanticScholarAdapter(apiKey string) *SemanticScholarAdapter {
-	return &SemanticScholarAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil), apiKey: apiKey}
+	return &SemanticScholarAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), apiKey: apiKey}
 }
 func (a *SemanticScholarAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("semantic_scholar", "semantic_scholar_api", domain.CategoryAcademic, domain.ChannelAPI, "semantic_scholar", []string{"paper", "author", "citation"}, true, false, false, 1, domain.ReliabilityCredentialedAPI)
@@ -1192,7 +1192,7 @@ type BraveAPIAdapter struct {
 }
 
 func NewBraveAPIAdapter(apiKey string, fallback ProviderAdapter) *BraveAPIAdapter {
-	return &BraveAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil), apiKey: apiKey, fallback: fallback}
+	return &BraveAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), apiKey: apiKey, fallback: fallback}
 }
 func (a *BraveAPIAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("brave", "brave_api", domain.CategoryWeb, domain.ChannelAPI, "brave", []string{"web"}, true, true, true, 5, domain.ReliabilityCredentialedAPI)
@@ -1258,7 +1258,7 @@ type XAPIAdapter struct {
 }
 
 func NewXAPIAdapter(bearerToken string, fallback ProviderAdapter) *XAPIAdapter {
-	return &XAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.0", 12*time.Second, false, 2, nil), bearerToken: bearerToken, fallback: fallback}
+	return &XAPIAdapter{http: NewHTTPHelper("OmniSearch/0.5.1", 12*time.Second, false, 2, nil), bearerToken: bearerToken, fallback: fallback}
 }
 func (a *XAPIAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("x", "x_api", domain.CategoryCommunity, domain.ChannelAPI, "x_api_v2", []string{"post", "author", "conversation", "recent"}, true, true, false, 2, domain.ReliabilityCredentialedAPI)
@@ -1347,7 +1347,7 @@ type RSSHubAdapter struct {
 
 func NewRSSHubAdapter(baseURL string, routes []string) *RSSHubAdapter {
 	return &RSSHubAdapter{
-		http:    NewHTTPHelper("OmniSearch/0.5.0", 15*time.Second, false, 1, nil),
+		http:    NewHTTPHelper("OmniSearch/0.5.1", 15*time.Second, false, 1, nil),
 		baseURL: strings.TrimRight(baseURL, "/") + "/",
 		routes:  routes,
 	}

@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -310,27 +309,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(resp)
-}
-
-func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024)
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		resp, hasResp := s.HandleJSONRPC(ctx, []byte(line))
-		if hasResp {
-			if _, err := fmt.Fprintf(w, "%s\n", string(resp)); err != nil {
-				return err
-			}
-		}
-	}
-	return scanner.Err()
 }
 
 func objSchema(props map[string]any, req ...string) map[string]any {

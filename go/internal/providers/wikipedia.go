@@ -61,7 +61,7 @@ func (r wikiResponse) problem(offset string) *ProviderError {
 type WikipediaAdapter struct{ http *HTTPHelper }
 
 func NewWikipediaAdapter(fallback func() string) *WikipediaAdapter {
-	return &WikipediaAdapter{http: NewHTTPHelper("OmniSearch/0.5.0 Wikipedia documentation client", 10*time.Second, true, 2, fallback)}
+	return &WikipediaAdapter{http: NewHTTPHelper("OmniSearch/0.5.1 Wikipedia documentation client", 10*time.Second, true, 2, fallback)}
 }
 func (a *WikipediaAdapter) Capabilities() domain.ProviderCapabilities {
 	return makeAdapter("wikipedia", "wikipedia_api", domain.CategoryDocumentation, domain.ChannelAPI, "wikipedia_action_api", []string{"documentation", "encyclopedia", "reference", "multilingual"}, false, false, false, 3, domain.ReliabilityPublicAPI)

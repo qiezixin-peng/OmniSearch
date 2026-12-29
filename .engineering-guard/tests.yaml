@@ -433,3 +433,9 @@ regressions:
       - scripts/windows-engine.ps1
       - scripts/windows-native.ps1
       - tests/test_windows_engine.py
+  - id: mcp-stdio-shutdown
+    suite: unit_go_daemon
+    description: Stop an idle stdio MCP server on cancellation while the input pipe remains open
+    trigger_paths:
+      - go/internal/mcp/stdio*.go
+      - go/cmd/omnisearchd/main.go

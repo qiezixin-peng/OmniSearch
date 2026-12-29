@@ -126,7 +126,7 @@ func main() {
 		rt.StartWorker(ctx)
 		srv := mcp.NewServer(rt, settings.MCPProfile)
 		if *transport == "stdio" {
-			if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+			if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 				logger.Error("stdio MCP exited with error", "err", err)
 				os.Exit(1)
 			}
