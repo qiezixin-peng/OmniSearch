@@ -60,7 +60,9 @@ def _blocked_domains(request: FetchRequest) -> set[str]:
     return domains
 
 
-def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
+def build_browser_options(
+    request: FetchRequest, proxy: Any, *, session_defaults: bool = False
+) -> dict[str, Any]:
     options: dict[str, Any] = {
         "timeout": request.timeout_ms,
         "locale": request.locale,
@@ -87,7 +89,9 @@ def build_browser_options(request: FetchRequest, proxy: Any) -> dict[str, Any]:
     }
     if request.load_dom is False:
         options["load_dom"] = False
-    if domains := _blocked_domains(request):
+    # A persistent profile can only be opened once. Supply filters on each
+    # fetch so later pages never inherit the first request's blocked domains.
+    if not session_defaults and (domains := _blocked_domains(request)):
         options["blocked_domains"] = domains
     return options
 
@@ -115,7 +119,6 @@ def build_session_key(request: FetchRequest, proxy: Any) -> tuple[Any, ...]:
     return (
         profile,
         proxy_key,
-        tuple(sorted(_blocked_domains(request))),
         request.locale or "",
         bool(request.headless),
         bool(request.hide_canvas),

@@ -458,7 +458,7 @@ def test_google_video_embeds_are_scoped_to_lightweight_search(tmp_path) -> None:
         expected = {"example.org", "youtube.com", "youtube-nocookie.com"}
         assert build_browser_options(search, None)["blocked_domains"] == expected
         assert build_session_fetch_kwargs(search)["blocked_domains"] == expected
-        assert build_session_key(search, None) != build_session_key(request(url, False), None)
+        assert build_session_key(search, None) == build_session_key(request(url, False), None)
     for other in (
         request(url, False),
         request("https://www.google.com/maps"),
@@ -466,3 +466,37 @@ def test_google_video_embeds_are_scoped_to_lightweight_search(tmp_path) -> None:
         request("https://www.youtube.com/search"),
     ):
         assert build_session_fetch_kwargs(other)["blocked_domains"] == {"example.org"}
+
+
+@pytest.mark.asyncio
+async def test_google_filter_does_not_lock_or_leak_into_reused_profile(tmp_path) -> None:
+    sessions = []
+    calls = []
+
+    class Session:
+        def __init__(self, **kwargs):
+            sessions.append(kwargs)
+
+        async def start(self):
+            pass
+
+        async def fetch(self, url, **kwargs):
+            calls.append(kwargs)
+            return FakeResponse(url=url)
+
+        async def close(self):
+            pass
+
+    fetcher = ScraplingFetcher(chrome_session_factory=Session)
+    try:
+        for url in ("https://www.google.com/search?q=video", "https://www.youtube.com/"):
+            await fetcher.fetch(FetchRequest(
+                url=url, mode=FetchMode.CHROME_MANAGED, disable_resources=True,
+                chrome_user_data_dir=str(tmp_path / "same-profile"),
+            ))
+        assert len(sessions) == 1
+        assert "blocked_domains" not in sessions[0]
+        assert "youtube.com" in calls[0]["blocked_domains"]
+        assert "blocked_domains" not in calls[1]
+    finally:
+        await fetcher.aclose()

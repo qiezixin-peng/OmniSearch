@@ -136,7 +136,7 @@ class ScraplingFetcher(ContentFetcher):
         factory = self._get_chrome_session_factory()
         extra = {"max_pages": max_pages} if max_pages is not None else {}
         session = factory(
-            **self._browser_options(request, proxy),
+            **build_browser_options(request, proxy, session_defaults=True),
             real_chrome=True,
             user_data_dir=request.chrome_user_data_dir,
             **extra,
