@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,9 +188,15 @@ func DialPublic(ctx context.Context, network, address string) (net.Conn, error) 
 		return nil, err
 	}
 	dialer := net.Dialer{Timeout: 10 * time.Second}
+	dial := dialer.DialContext
+	if proxy := os.Getenv("OMNISEARCH_PUBLIC_CONNECT_PROXY"); proxy != "" {
+		dial = func(ctx context.Context, _ string, target string) (net.Conn, error) {
+			return connectPublicIP(ctx, proxy, target)
+		}
+	}
 	var last error
 	for _, ip := range ips {
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		conn, err := dial(ctx, network, net.JoinHostPort(ip, port))
 		if err == nil {
 			return conn, nil
 		}

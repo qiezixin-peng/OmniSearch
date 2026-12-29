@@ -299,3 +299,11 @@ Windows Home 上的 Docker Desktop 只能以 WSL 2 作为 Linux 容器后端。�
 本地环境使用上面的原生运行方式；Compose 用于 Linux 云服务器或明确启用 WSL 2 的机器。
 
 详细范围和后续路线见 [docs/implementation-plan.md](docs/implementation-plan.md)。
+
+
+### 可选的本机文档代理
+
+只在需要代理的 Go 服务进程环境设置 `OMNISEARCH_PUBLIC_CONNECT_PROXY=127.0.0.1:17920`。
+使用实际可信的本机 HTTP CONNECT 端口，不带协议前缀。该选项不读取项目 .env。
+默认直连。开启后，正文、robots.txt 和未指定其他代理的 Google 跳转请求只向代理提交校验过的公网 IP，
+TLS 仍使用原域名。连接失败不会切回直连。移除此进程变量并重启可恢复默认行为。

@@ -439,3 +439,9 @@ regressions:
     trigger_paths:
       - go/internal/mcp/stdio*.go
       - go/cmd/omnisearchd/main.go
+  - id: public-connect-proxy
+    suite: unit_go_daemon
+    description: Verify IP-pinned loopback CONNECT, rejected targets and cancellation
+    trigger_paths:
+      - go/internal/security/public_connect*.go
+      - go/internal/security/url_validation.go
