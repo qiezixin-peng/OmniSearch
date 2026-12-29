@@ -4,6 +4,25 @@
 研究基础设施**，不是给最终用户操作的搜索网页。用户只向 Agent 提问；Agent 通过
 REST、MCP 或 CLI 自动调用 OmniSearch，并取得可追溯的资料和证据。
 
+## Windows Lite 引擎切换（v0.5.0）
+
+已有 Python 环境及浏览器依赖仍须保留。先备份 SQLite 数据库，确认没有活跃研究任务。
+使用已安装的 Go 和 Rust 工具链在项目根目录构建，切换前请停止旧的 RustGo 实例再覆盖二进制文件。
+
+```powershell
+New-Item -ItemType Directory -Force bin | Out-Null
+cargo build --locked --release --manifest-path rust/omnisearch-core/Cargo.toml
+Copy-Item rust/omnisearch-core/target/release/omnisearch-core.exe bin/
+go -C go build -o ../bin/omnisearchd.exe ./cmd/omnisearchd
+powershell.exe -NoProfile -File scripts/windows-native.ps1 UseRustGo
+powershell.exe -NoProfile -File scripts/windows-native.ps1 Status
+```
+
+切换仅影响本机。原有计划任务继续运行 Ensure，读取本地 `bin/runtime-engine.txt`。
+未选择引擎时默认运行 Python。RustGo 绑定回环地址，MCP 使用 8010，REST 使用 8000。
+运行 `powershell.exe -NoProfile -File scripts/windows-native.ps1 UsePython` 可切回 Python 并保留现有数据。
+Full 模式请先切回 Python。恢复数据库快照会丢失快照后的写入，仅在数据损坏时单独处理。
+
 ## 公开版本说明
 
 这是 OmniSearch 的首个公开开发版本。项目面向 **AI Agent、研究自动化和开发者工具**，

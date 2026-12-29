@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "omnisearch-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "base64",

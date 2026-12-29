@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("Install", "Register", "Uninstall", "Start", "Ensure", "Stop", "Status")]
+    [ValidateSet("Install", "Register", "Uninstall", "Start", "Ensure", "Stop", "Status", "UseRustGo", "UsePython")]
     [string]$Action = "Ensure",
     [ValidateSet("Lite", "Full")]
     [string]$Mode = "Lite",
@@ -29,6 +29,8 @@ $ScheduledTaskName = "OmniSearch-Agent-Runtime"
 $RSSHubRoot = Join-Path (Split-Path -Parent $ProjectRoot) "RSSHub"
 $NodeCommand = (Get-Command node.exe -ErrorAction SilentlyContinue).Source
 $RuntimeMutexName = "Local\OmniSearch-Agent-Runtime"
+
+. (Join-Path $PSScriptRoot 'windows-engine.ps1')
 
 function Get-AllServiceDefinitions([string]$McpProfile = "lite") {
     @(
@@ -71,6 +73,10 @@ function Get-AllServiceDefinitions([string]$McpProfile = "lite") {
 }
 
 function Get-ServiceDefinitions {
+    if ((Get-RuntimeEngine) -eq 'RustGo') {
+        if ($Mode -ne 'Lite') { throw 'Switch to Python before using Full mode' }
+        return Get-DaemonService
+    }
     if ($Mode -eq "Full") {
         return @(Get-AllServiceDefinitions -McpProfile "full")
     }
@@ -234,6 +240,9 @@ function Test-WorkerHealth {
 
 function Test-ServiceHealth([hashtable]$Service) {
     switch ($Service.Name) {
+        "daemon" {
+            return ($null -ne (Get-ManagedProcess $Service)) -and (Test-ApiHealth) -and (Test-McpHealth)
+        }
         "api" { return Test-ApiHealth }
         "worker" { return Test-WorkerHealth }
         "mcp" { return Test-McpHealth }
@@ -521,12 +530,22 @@ function Ensure-Services {
 
     Push-Location $ProjectRoot
     try {
-        & $Python -m omnisearch.storage.migrate
-        if ($LASTEXITCODE -ne 0) {
-            throw "Database migration failed with exit code $LASTEXITCODE"
+        if ((Get-RuntimeEngine) -eq 'Python') {
+            & $Python -m omnisearch.storage.migrate
+            if ($LASTEXITCODE -ne 0) {
+                throw "Database migration failed with exit code $LASTEXITCODE"
+            }
         }
         foreach ($Service in $Unhealthy) {
-            Stop-ServiceProcess $Service
+            if ($Service.Name -eq 'daemon') {
+                Stop-OwnedLiteProcess $Service
+                Assert-LitePortsFree @(8000,8010)
+            } elseif ($Mode -eq 'Lite' -and $Service.Name -eq 'mcp') {
+                Stop-OwnedLiteProcess $Service
+                Assert-LitePortsFree @(8010)
+            } else {
+                Stop-ServiceProcess $Service
+            }
             Start-ServiceProcess $Service
         }
     }
@@ -585,6 +604,10 @@ function Show-Status {
 }
 
 function Stop-Services {
+    if ((Get-RuntimeEngine) -eq 'RustGo') {
+        Stop-OwnedLiteProcess (Get-DaemonService)
+        return
+    }
     foreach ($Service in Get-AllServiceDefinitions) {
         Stop-ServiceProcess $Service
     }
@@ -688,6 +711,8 @@ function Uninstall-Runtime {
 }
 
 switch ($Action) {
+    "UseRustGo" { Invoke-WithRuntimeLock { Set-LiteEngine 'RustGo' } }
+    "UsePython" { Invoke-WithRuntimeLock { Set-LiteEngine 'Python' } }
     "Install" { Install-Runtime }
     "Register" { Register-Runtime }
     "Uninstall" { Uninstall-Runtime }

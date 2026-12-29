@@ -337,6 +337,7 @@ suites:
         - -q
         - tests/test_sidecar.py
         - tests/test_rust_go_parity.py
+        - tests/test_windows_engine.py
       cwd: .
       timeout: 5m
       environment_allowlist:
@@ -425,3 +426,10 @@ regressions:
       - go/internal/providers/api_sources.go
       - go/internal/services/search*.go
       - go/internal/storage/telemetry.go
+  - id: windows-engine-switch
+    suite: integration_rust_go_parity
+    description: Confirm Lite supervisor selection, failed activation recovery and Python rollback
+    trigger_paths:
+      - scripts/windows-engine.ps1
+      - scripts/windows-native.ps1
+      - tests/test_windows_engine.py

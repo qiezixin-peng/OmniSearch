@@ -111,6 +111,8 @@ modules:
       - quality
     criticality: high
     public_api_paths:
+      - scripts/windows-native.ps1
+      - scripts/windows-engine.ps1
       - src/omnisearch/apps/api/main.py
       - src/omnisearch/apps/api/vnext_routes.py
       - src/omnisearch/apps/mcp/gateway.py
