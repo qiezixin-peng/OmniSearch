@@ -7,6 +7,7 @@ from time import monotonic
 from typing import Any
 
 from omnisearch.fetchers.base import ContentFetcher, FetchPolicyError
+from omnisearch.fetchers.google_ready import fetch_until_ready
 from omnisearch.fetchers.models import FetchedDocument, FetchMode, FetchRequest
 from omnisearch.fetchers.scrapling_options import (
     UNSAFE_CHROMIUM_FLAGS as _UNSAFE_CHROMIUM_FLAGS,
@@ -253,9 +254,8 @@ class ScraplingFetcher(ContentFetcher):
         session = self._create_session(request, proxy)
         try:
             await session.start()
-            return await session.fetch(
-                str(request.url),
-                **self._session_fetch_kwargs(request),
+            return await fetch_until_ready(
+                session, request, self._session_fetch_kwargs(request)
             )
         finally:
             with suppress(Exception):
@@ -303,9 +303,8 @@ class ScraplingFetcher(ContentFetcher):
         tainted = False
         async with entry.lock:
             try:
-                return await entry.session.fetch(
-                    str(request.url),
-                    **self._session_fetch_kwargs(request),
+                return await fetch_until_ready(
+                    entry.session, request, self._session_fetch_kwargs(request)
                 )
             except BaseException as error:
                 is_timeout = (

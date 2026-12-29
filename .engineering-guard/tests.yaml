@@ -380,6 +380,8 @@ regressions:
     description: Scope slow video embed filtering to lightweight Google results and isolate pooled sessions
     trigger_paths:
       - src/omnisearch/fetchers/scrapling_options.py
+      - src/omnisearch/fetchers/google_ready.py
+      - tests/fetchers/test_google_ready.py
       - tests/fetchers/test_scrapling.py
   - id: browser-gpu-and-idle-reaper
     suite: unit_fetchers
