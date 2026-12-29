@@ -45,3 +45,11 @@ Set-LiteEngine Python
 if ((Get-RuntimeEngine) -ne 'Python') { throw 'rollback' }
 """
     subprocess.run([shell, "-NoProfile", "-Command", script], cwd=tmp_path, check=True, timeout=30)
+
+
+def test_python_accepts_shared_daemon_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnisearch.config import Settings
+
+    monkeypatch.delenv("OMNISEARCH_SIDECAR_PORT", raising=False)
+    example = Path(__file__).resolve().parents[1] / ".env.example"
+    assert Settings(_env_file=example).sidecar_port == 18020

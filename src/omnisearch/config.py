@@ -13,6 +13,20 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     api_host: str = "127.0.0.1"
     api_port: int = 8000
+    # Accept the shared daemon .env without relaxing validation for unknown settings.
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = Field(default=8010, ge=1, le=65535)
+    mcp_profile: str = "full"
+    rust_core_binary: str = ""
+    sidecar_host: str = "127.0.0.1"
+    sidecar_port: int = Field(default=18020, ge=1, le=65535)
+    sidecar_url: str = ""
+    sidecar_token: SecretStr | None = None
+    sidecar_idle_seconds: int = 900
+    sidecar_disabled: bool = False
+    sidecar_python: str = ""
+    ytdlp_binary: str = ""
+    ego_browser_binary: str = ""
     service_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
     brave_search_api_key: SecretStr | None = None
