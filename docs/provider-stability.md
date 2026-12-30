@@ -23,7 +23,8 @@ not presented as part of the active pool merely because its code exists.
 |---|---|---|
 | Google Search | Patchright + Scrapling + Ego Browser + Camoufox | Keep as required direct-browser discovery. No free project, including SearXNG or CloakBrowser, removes CAPTCHA/IP risk; failures remain visible. |
 | DuckDuckGo | Direct browser adapters | Keep as a second browser index. DDGS was removed after real runs showed provenance mismatch and unstable completion; SearXNG also records DDG CAPTCHA failures. |
-| Brave Search | Official Brave Search API when a key exists; browser stack otherwise | Prefer the official API. The no-key browser route is best-effort, not a stable API substitute. |
+| Keenable | Official Search & Fetch API (`POST /v1/search[/public]`, `POST /v1/fetch[/public]`) | P0 default independent web API and speed-first public Markdown fetcher (keyless by default; set `OMNISEARCH_KEENABLE_API_KEY` for 100k/mo org quota). Replaces unconfigured Firecrawl Tier-5 fallback. |
+| Brave Search | Official Brave Search API only | Credentialed opt-in (`enabled_by_default=false` unless `OMNISEARCH_BRAVE_SEARCH_API_KEY` is set). The redundant `brave_browser` scraping adapter was removed. |
 | GitHub | Official REST API; PyGithub/GithubKit are optional wrappers | Keep direct REST. Wrappers do not improve upstream availability; token support, retry, rate-limit handling and browser corroboration are retained. |
 | GitLab | Official REST API; `python-gitlab` is the mature wrapper | Keep official API. A token improves limits, but public project search remains usable without one. |
 | Hugging Face | Official Hub API; `huggingface_hub` is the official client | Keep the official endpoint. Retry transient connection failures; the client library is useful for repository operations but does not create a second index. |
@@ -41,6 +42,10 @@ not presented as part of the active pool merely because its code exists.
 | X | Official X API is the stable path but requires paid/credentialed access | Do not auto-select while the project is configured for no paid providers. Browser search remains explicit best-effort only. |
 | Bluesky | Public AT Protocol/AppView API; `atproto` is the maintained SDK | Keep as a stable public social source. |
 | YouTube | Official Data API v3 when configured; `yt-dlp` YouTube search extractor otherwise | Keep enabled. The no-key `yt-dlp` source client is primary and the browser is a reported fallback; an official key takes precedence when later configured. |
+| Bilibili | Agent-Reach CLI (`bili-cli` / `bilibili-api`) | Default-enabled `source_client` for video search and URL reading; redundant `web`/`github` channels pruned from Agent-Reach. |
+| V2EX | Agent-Reach CLI (`v2ex-api`) | Default-enabled `source_client` for hot/node topics (`node:<name>`) and full thread + reply reading. |
+| Xiaohongshu | Agent-Reach CLI (`opencli`) | Opt-in only (`enabled_by_default=false`); requires user-managed login session. Never auto-selected. |
+| Xueqiu | Agent-Reach CLI (`tencent` / `xueqiu-api`) | Opt-in only (`enabled_by_default=false`); never auto-selected. |
 | RSSHub | Self-hosted RSSHub | Keep as a local specialist service. Stability is route-specific; it is not a general web-search replacement. |
 | Internet Archive | Official Advanced Search API; `internetarchive` is the maintained client | Keep as the stable historical/archive source. |
 

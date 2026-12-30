@@ -570,16 +570,18 @@ func (s *Server) registerAll() {
 
 	reg("fetch_page", "Fetch, extract, version and chunk a public web page or PDF.",
 		objSchema(map[string]any{
-			"url":                  map[string]any{"type": "string"},
-			"use_browser_fallback": map[string]any{"type": "boolean", "default": true},
-			"solve_cloudflare":     map[string]any{"type": "boolean", "default": true},
-			"respect_robots_txt":   map[string]any{"type": "boolean", "default": true},
+			"url":                   map[string]any{"type": "string"},
+			"use_browser_fallback":  map[string]any{"type": "boolean", "default": true},
+			"use_keenable_fallback": map[string]any{"type": "boolean", "default": true},
+			"solve_cloudflare":      map[string]any{"type": "boolean", "default": true},
+			"respect_robots_txt":    map[string]any{"type": "boolean", "default": true},
 		}, "url"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			ub := boolArg(args, "use_browser_fallback", true)
+			uk := boolArg(args, "use_keenable_fallback", true)
 			sc := boolArg(args, "solve_cloudflare", true)
 			doc, err := s.rt.Acquisition.Fetch(ctx, services.AcquisitionRequest{
-				URL: strArg(args, "url"), UseBrowserFallback: &ub, SolveCloudflare: &sc, RespectRobotsTxt: boolArg(args, "respect_robots_txt", true),
+				URL: strArg(args, "url"), UseBrowserFallback: &ub, UseKeenableFallback: &uk, SolveCloudflare: &sc, RespectRobotsTxt: boolArg(args, "respect_robots_txt", true),
 			})
 			if err != nil {
 				return nil, err
@@ -592,27 +594,41 @@ func (s *Server) registerAll() {
 		})
 
 	reg("fetch_batch", "Fetch and persist several public pages or PDFs concurrently.",
-		objSchema(map[string]any{"use_browser_fallback": map[string]any{"type": "boolean", "default": true}, "solve_cloudflare": map[string]any{"type": "boolean", "default": true}, "urls": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}}, "urls"),
+		objSchema(map[string]any{
+			"use_browser_fallback":  map[string]any{"type": "boolean", "default": true},
+			"use_keenable_fallback": map[string]any{"type": "boolean", "default": true},
+			"solve_cloudflare":      map[string]any{"type": "boolean", "default": true},
+			"urls":                  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		}, "urls"),
 		func(ctx context.Context, args map[string]any) (any, error) {
 			urls := strSliceArg(args, "urls")
 			if len(urls) < 1 || len(urls) > 50 {
 				return nil, fmt.Errorf("expected 1..50 urls")
 			}
 			out := make([]map[string]any, len(urls))
-			browser, solve := boolArg(args, "use_browser_fallback", true), boolArg(args, "solve_cloudflare", true)
-			runBatch(urls, func(i int, u string) {
-				doc, err := s.rt.Acquisition.Fetch(ctx, services.AcquisitionRequest{URL: u, UseBrowserFallback: &browser, SolveCloudflare: &solve})
+			browser := boolArg(args, "use_browser_fallback", true)
+			keenable := boolArg(args, "use_keenable_fallback", true)
+			solve := boolArg(args, "solve_cloudflare", true)
+			reqs := make([]services.AcquisitionRequest, len(urls))
+			for i, u := range urls {
+				b, k, sc := browser, keenable, solve
+				reqs[i] = services.AcquisitionRequest{
+					URL: u, UseBrowserFallback: &b, UseKeenableFallback: &k, SolveCloudflare: &sc,
+				}
+			}
+			docs, errs := s.rt.Acquisition.FetchBatch(ctx, reqs)
+			for i, u := range urls {
+				if errs[i] != nil {
+					out[i] = map[string]any{"url": u, "error": errs[i].Error()}
+					continue
+				}
+				st, err := s.rt.Documents.Store(ctx, docs[i], "", "")
 				if err != nil {
 					out[i] = map[string]any{"url": u, "error": err.Error()}
-					return
+					continue
 				}
-				st, err := s.rt.Documents.Store(ctx, doc, "", "")
-				if err != nil {
-					out[i] = map[string]any{"url": u, "error": err.Error()}
-					return
-				}
-				out[i] = map[string]any{"document": doc, "stored": st}
-			})
+				out[i] = map[string]any{"document": docs[i], "stored": st}
+			}
 			return out, nil
 		})
 

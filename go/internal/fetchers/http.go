@@ -18,7 +18,7 @@ type SafeHTTPFetcher struct {
 
 func NewSafeHTTPFetcher() *SafeHTTPFetcher {
 	return &SafeHTTPFetcher{
-		UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OmniSearch/0.5.2",
+		UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) OmniSearch/0.5.3",
 	}
 }
 

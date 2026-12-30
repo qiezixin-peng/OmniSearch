@@ -62,14 +62,18 @@ type Settings struct {
 	MihomoExecutable             string
 	SearchAPITimeoutSeconds      float64
 	SearchBrowserTimeoutSeconds  float64
+	SearchFastTailSeconds        float64
 	BrowserGlobalConcurrency     int
 	SearchCacheTTLSeconds        float64
 	SearchCacheMaxEntries        int
 	ResearchQueryConcurrency     int
 	AcquisitionConcurrency       int
-	FirecrawlBaseURL             string
-	FirecrawlAPIKey              string
-	FirecrawlTimeoutSeconds      float64
+	KeenableEnabled              bool
+	KeenableAPIKey               string
+	KeenableBaseURL              string
+	KeenableAppTitle             string
+	KeenableFetchEnabled         bool
+	KeenableTimeoutSeconds       float64
 	RustCoreBinary               string
 	SidecarPython                string
 	SidecarURL                   string
@@ -78,6 +82,8 @@ type Settings struct {
 	SidecarIdleSeconds           int
 	SidecarDisabled              bool
 	YtDlpBinary                  string
+	AgentReachEnabled            bool
+	AgentReachBinary             string
 	EgoBrowserBinary             string
 	WorkDir                      string
 }
@@ -199,14 +205,18 @@ func Load(envFile string) Settings {
 		MihomoExecutable:            get("MIHOMO_EXECUTABLE", `C:\Program Files\Clash Verge\verge-mihomo.exe`),
 		SearchAPITimeoutSeconds:     getFloat("SEARCH_API_TIMEOUT_SECONDS", 20.0),
 		SearchBrowserTimeoutSeconds: getFloat("SEARCH_BROWSER_TIMEOUT_SECONDS", 35.0),
+		SearchFastTailSeconds:       getFloat("SEARCH_FAST_TAIL_SECONDS", 4.0),
 		BrowserGlobalConcurrency:    getInt("BROWSER_GLOBAL_CONCURRENCY", 2),
 		SearchCacheTTLSeconds:       getFloat("SEARCH_CACHE_TTL_SECONDS", 900.0),
 		SearchCacheMaxEntries:       getInt("SEARCH_CACHE_MAX_ENTRIES", 2048),
 		ResearchQueryConcurrency:    getInt("RESEARCH_QUERY_CONCURRENCY", 8),
 		AcquisitionConcurrency:      getInt("ACQUISITION_CONCURRENCY", 6),
-		FirecrawlBaseURL:            get("FIRECRAWL_BASE_URL", ""),
-		FirecrawlAPIKey:             get("FIRECRAWL_API_KEY", ""),
-		FirecrawlTimeoutSeconds:     getFloat("FIRECRAWL_TIMEOUT_SECONDS", 30.0),
+		KeenableEnabled:             getBool("KEENABLE_ENABLED", true),
+		KeenableAPIKey:              get("KEENABLE_API_KEY", ""),
+		KeenableBaseURL:             get("KEENABLE_BASE_URL", "https://api.keenable.ai"),
+		KeenableAppTitle:            get("KEENABLE_APP_TITLE", "OmniSearch"),
+		KeenableFetchEnabled:        getBool("KEENABLE_FETCH_ENABLED", true),
+		KeenableTimeoutSeconds:      getFloat("KEENABLE_TIMEOUT_SECONDS", 15.0),
 		RustCoreBinary:              get("RUST_CORE_BINARY", ""),
 		SidecarPython:               get("SIDECAR_PYTHON", ""),
 		SidecarURL:                  get("SIDECAR_URL", ""),
@@ -215,6 +225,8 @@ func Load(envFile string) Settings {
 		SidecarIdleSeconds:          getInt("SIDECAR_IDLE_SECONDS", 900),
 		SidecarDisabled:             getBool("SIDECAR_DISABLED", false),
 		YtDlpBinary:                 get("YTDLP_BINARY", ""),
+		AgentReachEnabled:           getBool("AGENT_REACH_ENABLED", true),
+		AgentReachBinary:            get("AGENT_REACH_BINARY", ""),
 		EgoBrowserBinary:            get("EGO_BROWSER_BINARY", ""),
 		WorkDir:                     wd,
 	}

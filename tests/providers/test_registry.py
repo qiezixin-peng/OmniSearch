@@ -8,14 +8,15 @@ def test_default_pool_contains_required_sources() -> None:
     registry = build_default_registry()
     source_ids = {source.source_id for source in registry.list()}
     assert {
+        "keenable",
         "google",
         "duckduckgo",
         "github",
         "arxiv",
         "crossref",
         "openalex",
-        "brave",
     } <= source_ids
+    assert registry.get("keenable").priority == 0
 
 
 def test_google_has_chrome_and_ego_adapters() -> None:
@@ -54,7 +55,12 @@ def test_unconfigured_or_paid_only_sources_are_not_auto_selected() -> None:
     assert "semantic_scholar" not in enabled
     assert "x" not in enabled
     assert "reddit" not in enabled
+    assert "brave" not in enabled
+    assert "xiaohongshu" not in enabled
+    assert "xueqiu" not in enabled
     assert "youtube" in enabled
+    assert "bilibili" in enabled
+    assert "v2ex" in enabled
 
 
 def test_documentation_sources_registered_and_select_falls_back_to_web() -> None:
@@ -101,4 +107,4 @@ def test_web_priorities_and_duckduckgo_domain_filter() -> None:
     assert all(
         adapter.supports_domain_filter for adapter in registry.get("duckduckgo").adapters
     )
-    assert len(registry.list(enabled_only=False)) == 24
+    assert len(registry.list(enabled_only=False)) == 29

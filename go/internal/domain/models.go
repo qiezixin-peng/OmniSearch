@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-const Version = "0.5.2"
+const Version = "0.5.3"
 
 type ResearchStatus string
 
@@ -229,6 +229,7 @@ type QuickSearchCommand struct {
 	Query               string   `json:"query"`
 	Sources             []string `json:"sources,omitempty"`
 	SourcesExplicit     bool     `json:"-"`
+	StrictWait          bool     `json:"-"`
 	Language            string   `json:"language,omitempty"`
 	MaxResultsPerSource int      `json:"max_results_per_source,omitempty"`
 	Domain              string   `json:"domain,omitempty"`

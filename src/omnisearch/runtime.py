@@ -9,7 +9,7 @@ from omnisearch.core.research import ResearchCoordinator
 from omnisearch.fetchers import (
     CamoufoxFetcher,
     EgoBrowserFetcher,
-    FirecrawlFetcher,
+    KeenableFetcher,
     PatchrightFetcher,
     SafeHttpFetcher,
     ScraplingFetcher,
@@ -17,40 +17,9 @@ from omnisearch.fetchers import (
 from omnisearch.models import OpenAICompatibleModelGateway
 from omnisearch.network import StickyProxyManager
 from omnisearch.observability import configure_observability
-from omnisearch.providers.api import (
-    ArxivAdapter,
-    BlueskyAdapter,
-    BraveSearchAdapter,
-    CoreAdapter,
-    CrossrefAdapter,
-    EuropePmcAdapter,
-    GitHubSearchAdapter,
-    GitLabAdapter,
-    HackerNewsAdapter,
-    HuggingFaceAdapter,
-    InternetArchiveAdapter,
-    MdnDocsAdapter,
-    OpenAlexAdapter,
-    PrawRedditAdapter,
-    RssHubAdapter,
-    SemanticScholarAdapter,
-    StackExchangeAdapter,
-    WikipediaAdapter,
-    XSearchAdapter,
-    YouTubeAdapter,
-    YtDlpYouTubeAdapter,
-)
-from omnisearch.providers.browser import (
-    BraveBrowserAdapter,
-    DuckDuckGoBrowserAdapter,
-    GoogleBrowserAdapter,
-    GooglePatentsBrowserAdapter,
-    GoogleScholarBrowserAdapter,
-    RedditBrowserAdapter,
-    XBrowserAdapter,
-    YouTubeBrowserAdapter,
-)
+from omnisearch.providers.api.agent_reach import discover_agent_reach
 from omnisearch.providers.catalog import build_default_registry
+from omnisearch.providers.factory import build_provider_adapters
 from omnisearch.providers.registry import SourceRegistry
 from omnisearch.security.url_validation import doh_cache_stats
 from omnisearch.services.acquisition import DocumentAcquisitionService
@@ -89,7 +58,8 @@ class OmniRuntime:
     _sticky_proxy: StickyProxyManager | None = field(default=None, repr=False)
     _patchright: PatchrightFetcher | None = field(default=None, repr=False)
     _scrapling: ScraplingFetcher | None = field(default=None, repr=False)
-    _firecrawl: FirecrawlFetcher | None = field(default=None, repr=False)
+    _keenable: KeenableFetcher | None = field(default=None, repr=False)
+    _agent_reach_bin: str | None = field(default=None, repr=False)
     _chrome_user_data_dir: Path | None = field(default=None, repr=False)
     _closers: tuple[Any, ...] = field(default=(), repr=False)
 
@@ -108,9 +78,7 @@ class OmniRuntime:
             for source_dir in self._chrome_user_data_dir.iterdir():
                 if not source_dir.is_dir():
                     continue
-                profile_count += sum(
-                    1 for entry in source_dir.iterdir() if entry.is_dir()
-                )
+                profile_count += sum(1 for entry in source_dir.iterdir() if entry.is_dir())
         return {
             "browser_pools": {
                 "scrapling": self._scrapling.pool_stats() if self._scrapling else {},
@@ -118,9 +86,14 @@ class OmniRuntime:
             },
             "sticky_proxy": self._sticky_proxy.diagnostics() if self._sticky_proxy else {},
             "doh_cache": doh_cache_stats(),
-            "firecrawl": {
-                "configured": self._firecrawl.is_configured if self._firecrawl else False,
-                "target": self._firecrawl.target_kind if self._firecrawl else None,
+            "keenable": {
+                "configured": bool(self._keenable and self._keenable.is_configured),
+                "keyed": bool(self._keenable and self._keenable.is_keyed),
+                "fetch_enabled": bool(self._keenable and self._keenable.is_configured),
+            },
+            "agent_reach": {
+                "configured": bool(self._agent_reach_bin),
+                "binary": self._agent_reach_bin,
             },
             "chrome_profiles": {
                 "root": str(self._chrome_user_data_dir) if self._chrome_user_data_dir else None,
@@ -215,15 +188,21 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
     browser_fallback_tuple = tuple(browser_fallbacks)
     safe_http = SafeHttpFetcher()
     ego = EgoBrowserFetcher(settings.ego_script_dir)
-    firecrawl_key = (
-        settings.firecrawl_api_key.get_secret_value()
-        if settings.firecrawl_api_key
-        else None
+    keenable_key = (
+        settings.keenable_api_key.get_secret_value() if settings.keenable_api_key else None
     )
-    firecrawl = FirecrawlFetcher(
-        base_url=settings.firecrawl_base_url,
-        api_key=firecrawl_key,
-        timeout_seconds=settings.firecrawl_timeout_seconds,
+    keenable_fetcher = KeenableFetcher(
+        enabled=settings.keenable_enabled and settings.keenable_fetch_enabled,
+        api_key=keenable_key,
+        base_url=settings.keenable_base_url,
+        app_title=settings.keenable_app_title,
+        timeout_seconds=settings.keenable_timeout_seconds,
+        fallback_proxy_resolver=sticky_proxy.proxy_url,
+    )
+    agent_reach_bin = (
+        discover_agent_reach(settings.agent_reach_binary)
+        if settings.agent_reach_enabled
+        else None
     )
     acquisition = DocumentAcquisitionService(
         safe_http,
@@ -231,11 +210,12 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         ego,
         settings.chrome_user_data_dir / "acquisition",
         browser_fallback_fetchers=browser_fallback_tuple,
-        firecrawl_fetcher=firecrawl,
+        keenable_fetcher=keenable_fetcher,
         ego_fallback_enabled=settings.ego_fallback_enabled,
+        agent_reach_executable=agent_reach_bin,
     )
     crawler = SiteCrawler(acquisition, documents)
-    site_mapper = SiteMapper(safe_http, firecrawl_fetcher=firecrawl)
+    site_mapper = SiteMapper(safe_http)
     interactor = PageInteractionService(
         ego,
         documents,
@@ -246,125 +226,20 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         disable_background_downloads=settings.browser_disable_background_downloads,
         prefer_ego_auto=settings.ego_fallback_enabled,
     )
-    github_token = settings.github_token.get_secret_value() if settings.github_token else None
-    brave_key = (
-        settings.brave_search_api_key.get_secret_value() if settings.brave_search_api_key else None
+    provider_adapters = build_provider_adapters(
+        settings,
+        sources,
+        patchright=patchright,
+        browser_fallback_tuple=browser_fallback_tuple,
+        ego=ego,
+        sticky_proxy=sticky_proxy,
+        agent_reach_bin=agent_reach_bin,
     )
-    openalex_key = (
-        settings.openalex_api_key.get_secret_value() if settings.openalex_api_key else None
-    )
-    semantic_scholar_key = (
-        settings.semantic_scholar_api_key.get_secret_value()
-        if settings.semantic_scholar_api_key
-        else None
-    )
-    reddit_client_id = (
-        settings.reddit_client_id.get_secret_value() if settings.reddit_client_id else None
-    )
-    reddit_client_secret = (
-        settings.reddit_client_secret.get_secret_value() if settings.reddit_client_secret else None
-    )
-    gitlab_token = settings.gitlab_token.get_secret_value() if settings.gitlab_token else None
-    core_key = settings.core_api_key.get_secret_value() if settings.core_api_key else None
-    x_token = settings.x_bearer_token.get_secret_value() if settings.x_bearer_token else None
-    youtube_key = settings.youtube_api_key.get_secret_value() if settings.youtube_api_key else None
-    browser_adapter_options = {
-        "chrome_fetcher": patchright,
-        "browser_fallback_fetchers": browser_fallback_tuple,
-        "ego_fetcher": ego,
-        "ego_fallback_enabled": settings.ego_fallback_enabled,
-        "chrome_user_data_dir": str(settings.chrome_user_data_dir),
-        "route_rotator": sticky_proxy.rotate,
-        "route_identity": sticky_proxy.current_route,
-        "route_lease": sticky_proxy.use_route,
-        "proxy_url_resolver": sticky_proxy.proxy_url,
-    }
-    x_browser = XBrowserAdapter(
-        **browser_adapter_options,
-    )
-    x_adapter = XSearchAdapter(bearer_token=x_token, fallback=x_browser) if x_token else x_browser
-    brave_browser = BraveBrowserAdapter(
-        **browser_adapter_options,
-    )
-    brave_adapter = (
-        BraveSearchAdapter(api_key=brave_key, fallback=brave_browser)
-        if brave_key
-        else brave_browser
-    )
-    youtube_browser = YouTubeBrowserAdapter(
-        **browser_adapter_options,
-    )
-    youtube_source_client = YtDlpYouTubeAdapter(fallback=youtube_browser)
-    youtube_adapter = (
-        YouTubeAdapter(api_key=youtube_key, fallback=youtube_source_client)
-        if youtube_key
-        else youtube_source_client
-    )
-    reddit_browser = RedditBrowserAdapter(
-        **browser_adapter_options,
-    )
-    reddit_adapter = (
-        PrawRedditAdapter(
-            client_id=reddit_client_id,
-            client_secret=reddit_client_secret,
-            user_agent=settings.reddit_user_agent,
-            fallback=reddit_browser,
-        )
-        if reddit_client_id and reddit_client_secret
-        else reddit_browser
-    )
-    sources.get("reddit").enabled_by_default = bool(reddit_client_id and reddit_client_secret)
-    sources.get("semantic_scholar").enabled_by_default = bool(semantic_scholar_key)
-    sources.get("x").enabled_by_default = bool(x_token)
-    openalex_adapter = OpenAlexAdapter(api_key=openalex_key, polite_email=settings.polite_email)
-    crossref_adapter = CrossrefAdapter(polite_email=settings.polite_email)
-    rsshub_routes = [route.strip() for route in settings.rsshub_routes.split(",") if route.strip()]
-    provider_adapters = [
-        GitHubSearchAdapter(
-            token=github_token,
-            fallback_proxy_resolver=sticky_proxy.proxy_url,
-        ),
-        ArxivAdapter(
-            index_fallback=openalex_adapter,
-            fallback_proxy_resolver=sticky_proxy.proxy_url,
-        ),
-        crossref_adapter,
-        openalex_adapter,
-        StackExchangeAdapter(),
-        GitLabAdapter(token=gitlab_token),
-        reddit_adapter,
-        CoreAdapter(api_key=core_key),
-        x_adapter,
-        BlueskyAdapter(),
-        HackerNewsAdapter(),
-        HuggingFaceAdapter(),
-        EuropePmcAdapter(),
-        RssHubAdapter(base_url=settings.rsshub_base_url, routes=rsshub_routes),
-        InternetArchiveAdapter(),
-        WikipediaAdapter(fallback_proxy_resolver=sticky_proxy.proxy_url),
-        MdnDocsAdapter(fallback_proxy_resolver=sticky_proxy.proxy_url),
-        youtube_adapter,
-        brave_adapter,
-        GoogleBrowserAdapter(
-            **browser_adapter_options,
-        ),
-        DuckDuckGoBrowserAdapter(
-            **browser_adapter_options,
-        ),
-        GoogleScholarBrowserAdapter(
-            index_fallback=crossref_adapter,
-            **browser_adapter_options,
-        ),
-        GooglePatentsBrowserAdapter(
-            **browser_adapter_options,
-        ),
-    ]
-    if semantic_scholar_key:
-        provider_adapters.append(SemanticScholarAdapter(api_key=semantic_scholar_key))
     search = MultiSourceSearchService(
         provider_adapters,
         api_timeout_seconds=settings.search_api_timeout_seconds,
         browser_timeout_seconds=settings.search_browser_timeout_seconds,
+        fast_tail_seconds=settings.search_fast_tail_seconds,
         browser_max_concurrency=settings.browser_global_concurrency,
         cache_ttl_seconds=settings.search_cache_ttl_seconds,
         cache_max_entries=settings.search_cache_max_entries,
@@ -380,9 +255,7 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
             api_key=(settings.model_api_key.get_secret_value() if settings.model_api_key else None),
         )
     structured_extractor = StructuredExtractionService(
-        acquisition,
-        documents,
-        model_gateway=model_gateway,
+        acquisition, documents, model_gateway=model_gateway
     )
     research = ResearchExecutionService(
         coordinator,
@@ -426,7 +299,8 @@ def build_runtime(settings: Settings | None = None) -> OmniRuntime:
         _sticky_proxy=sticky_proxy,
         _patchright=patchright,
         _scrapling=scrapling,
-        _firecrawl=firecrawl,
+        _keenable=keenable_fetcher,
+        _agent_reach_bin=agent_reach_bin,
         _chrome_user_data_dir=settings.chrome_user_data_dir,
-        _closers=(patchright, scrapling, interactor),
+        _closers=(patchright, scrapling, interactor, keenable_fetcher),
     )

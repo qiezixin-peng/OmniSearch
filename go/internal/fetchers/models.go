@@ -9,7 +9,7 @@ const (
 	ModeChromeManaged FetchMode = "chrome_managed"
 	ModeChromeCDP     FetchMode = "chrome_cdp"
 	ModeEgoBrowser    FetchMode = "ego_browser"
-	ModeFirecrawl     FetchMode = "firecrawl"
+	ModeKeenable      FetchMode = "keenable"
 )
 
 type FetchRequest struct {

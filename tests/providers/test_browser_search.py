@@ -8,7 +8,6 @@ from omnisearch.fetchers import ContentFetcher, FetchedDocument
 from omnisearch.providers.api import OpenAlexAdapter
 from omnisearch.providers.base import ProviderError
 from omnisearch.providers.browser import (
-    BraveBrowserAdapter,
     DuckDuckGoBrowserAdapter,
     GoogleBrowserAdapter,
     GooglePatentsBrowserAdapter,
@@ -571,22 +570,6 @@ async def test_x_prefers_stable_indexed_search_before_authenticated_session() ->
 
 
 @pytest.mark.asyncio
-async def test_brave_browser_parser_extracts_external_results() -> None:
-    source = """<div class="snippet" data-type="web">
-    <a href="https://example.org/research"><div class="title">Primary research</div></a>
-    <div class="description">Technical details</div></div>"""
-    fetcher = FakeFetcher(source)
-    adapter = BraveBrowserAdapter(
-        chrome_fetcher=fetcher, ego_fetcher=fetcher, chrome_user_data_dir="C:/dedicated"
-    )
-
-    results = [item async for item in adapter.search(search_request())]
-
-    assert str(results[0].url) == "https://example.org/research"
-    assert results[0].snippet == "Technical details"
-
-
-@pytest.mark.asyncio
 async def test_reddit_browser_parser_accepts_indexed_redirect() -> None:
     source = """<a class="result__a"
     href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Ftest%2Fcomments%2Fabc%2Ftopic%2F">
@@ -947,7 +930,6 @@ async def test_google_extracts_snippets_and_role_heading_cards() -> None:
 
 def test_other_browser_adapters_enable_resource_blocking_and_proxy() -> None:
     for adapter_cls in (
-        BraveBrowserAdapter,
         RedditBrowserAdapter,
         YouTubeBrowserAdapter,
         XBrowserAdapter,
@@ -1188,12 +1170,6 @@ def test_ego_fallback_disabled_omits_ego_from_all_browser_adapters() -> None:
             ego_fallback_enabled=False,
         ),
         DuckDuckGoBrowserAdapter(
-            chrome_fetcher=chrome,
-            ego_fetcher=ego,
-            chrome_user_data_dir="C:/dedicated",
-            ego_fallback_enabled=False,
-        ),
-        BraveBrowserAdapter(
             chrome_fetcher=chrome,
             ego_fetcher=ego,
             chrome_user_data_dir="C:/dedicated",

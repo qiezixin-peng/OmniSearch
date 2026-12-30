@@ -26,6 +26,10 @@ const NATIVE_SOURCE_HOSTS: &[(&str, &[&str])] = &[
     ("youtube", &["youtube.com", "youtu.be"]),
     ("x", &["x.com", "twitter.com"]),
     ("bluesky", &["bsky.app"]),
+    ("bilibili", &["bilibili.com", "b23.tv"]),
+    ("v2ex", &["v2ex.com"]),
+    ("xiaohongshu", &["xiaohongshu.com", "xhslink.com"]),
+    ("xueqiu", &["xueqiu.com"]),
 ];
 
 const REPO_NATIVE_SOURCES: &[&str] = &["github", "gitlab", "huggingface"];
@@ -147,12 +151,13 @@ pub fn select_default_sources(
                 chosen.push(source_id.to_string());
             }
         }
-        for web in ["google", "duckduckgo"] {
+        for web in ["keenable", "google", "duckduckgo"] {
             if !chosen.contains(&web.to_string()) {
                 chosen.push(web.to_string());
             }
         }
     } else {
+        chosen.push("keenable".to_string());
         chosen.push("google".to_string());
         chosen.push("duckduckgo".to_string());
         let analyzer = HeuristicQueryAnalyzer;

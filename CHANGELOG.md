@@ -2,6 +2,13 @@
 
 本项目的公开版本变更记录保存在此文件。
 
+## 0.5.3 — 2026-12-30
+
+- 原生接入 Keenable 独立网页搜索与公开网页快速 Markdown 抓取（默认免 Key，配置 `OMNISEARCH_KEENABLE_API_KEY` 自动切换带 Key 正式接口；支持连接池复用、代理回退、5 条批量抓取及 MCP `use_keenable_fallback` 开关）。
+- 接入 Agent-Reach 中文垂直社区渠道（默认启用 `bilibili`、`v2ex` 及垂直 URL 直读；通过 `~/.agent-reach/state.json` 精确检测渠道状态避免未添加源误报；新增 V2EX 热榜 90 秒缓存与 Keenable `site:v2ex.com` 历史贴回退）。
+- 新增快搜软尾窗超时（`OMNISEARCH_SEARCH_FAST_TAIL_SECONDS`，默认 4s），快速 API 源就绪后避免被慢浏览器拖尾且不误触发熔断；深度研究保持严格双通道完整等待。
+- 移除未配置的 Firecrawl Tier-5 占位栈与冗余 `brave_browser` 适配器（保留 `brave_api` 配 Key 按需启用），拆分 `providers/factory.py` 与 `services/acquisition_helpers.py`，并修复 `test_rust_go_parity.py` 使用 `cargo metadata` 动态解析产物目录。
+
 ## 0.5.2 — 2026-12-29
 
 - Google 轻量搜索在结果就绪后提前读取，减少慢脚本和视频嵌入导致的超时。遇到限流、访问拒绝或验证页时停止重试。

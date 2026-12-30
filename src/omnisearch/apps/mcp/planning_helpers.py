@@ -223,33 +223,55 @@ def build_research_result_payload(
 
 
 async def fetch_urls_batch(
-    engine: OmniRuntime, urls: list[str], *, use_browser_fallback: bool, solve_cloudflare: bool
+    engine: OmniRuntime,
+    urls: list[str],
+    *,
+    use_browser_fallback: bool,
+    solve_cloudflare: bool,
+    use_keenable_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     from omnisearch.services.acquisition import AcquisitionRequest
 
     if not 1 <= len(urls) <= 50:
         raise ValueError("urls must contain between 1 and 50 items")
-    semaphore = asyncio.Semaphore(4)
-
-    async def fetch_one(url: str) -> dict[str, Any]:
-        async with semaphore:
-            try:
-                document = await engine.acquisition.fetch(
-                    AcquisitionRequest(
-                        url=url, use_browser_fallback=use_browser_fallback,
-                        solve_cloudflare=solve_cloudflare,
-                    )
-                )
-                stored = engine.documents.store(document)
-                return {
+    commands = [
+        AcquisitionRequest(
+            url=url,
+            use_browser_fallback=use_browser_fallback,
+            use_keenable_fallback=use_keenable_fallback,
+            solve_cloudflare=solve_cloudflare,
+        )
+        for url in urls
+    ]
+    batch_results = await engine.acquisition.fetch_batch(commands)
+    output: list[dict[str, Any]] = []
+    for url, (document, error) in zip(urls, batch_results, strict=True):
+        if error is not None or document is None:
+            output.append(
+                {
+                    "url": url,
+                    "error": (
+                        f"{type(error).__name__}: {error}"
+                        if error is not None
+                        else "AcquisitionError: no document returned"
+                    ),
+                }
+            )
+            continue
+        try:
+            stored = engine.documents.store(document)
+            output.append(
+                {
                     "url": url,
                     "document": document.model_dump(mode="json"),
                     "stored": stored.model_dump(mode="json"),
                 }
-            except Exception as error:
-                return {"url": url, "error": f"{type(error).__name__}: {error}"}
-
-    return await asyncio.gather(*(fetch_one(url) for url in urls))
+            )
+        except Exception as store_error:
+            output.append(
+                {"url": url, "error": f"{type(store_error).__name__}: {store_error}"}
+            )
+    return output
 
 
 async def list_sources_payload(engine: OmniRuntime) -> list[dict[str, Any]]:

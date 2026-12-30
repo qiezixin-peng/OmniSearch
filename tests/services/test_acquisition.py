@@ -235,63 +235,6 @@ async def test_acquires_office_docx_document(tmp_path: Path, monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
-async def test_tier5_firecrawl_fallback_runs_only_when_configured_and_local_fails(
-    tmp_path: Path, monkeypatch
-) -> None:
-    async def allow_url(_url: str) -> None:
-        return None
-
-    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", allow_url)
-
-    class ConfigurableFakeFetcher(FakeFetcher):
-        def __init__(self, *, configured: bool, **kwargs) -> None:
-            super().__init__(**kwargs)
-            self.is_configured = configured
-
-    unconfigured = ConfigurableFakeFetcher(
-        configured=False,
-        error=AssertionError("unconfigured firecrawl must not be called"),
-    )
-    failing_service = DocumentAcquisitionService(
-        FakeFetcher(error=RuntimeError("http blocked")),
-        FakeFetcher(error=RuntimeError("chrome blocked")),
-        FakeFetcher(error=RuntimeError("ego blocked")),
-        tmp_path,
-        firecrawl_fetcher=unconfigured,
-    )
-    with pytest.raises(Exception, match="all acquisition modes failed"):
-        await failing_service.fetch(AcquisitionRequest(url="https://example.com/hard"))
-
-    configured = ConfigurableFakeFetcher(
-        configured=True,
-        result=FetchedDocument(
-            url="https://example.com/hard",
-            final_url="https://example.com/hard",
-            mode=FetchMode.FIRECRAWL,
-            status_code=200,
-            content_type="text/markdown",
-            markdown=(
-                "# Clean Firecrawl Result\n\n"
-                + ("Detailed clean markdown extracted by Tier-5 fallback. " * 4)
-            ),
-            metadata={"title": "Clean Title", "links": ["https://example.com/next"]},
-        ),
-    )
-    recovered_service = DocumentAcquisitionService(
-        FakeFetcher(error=RuntimeError("http blocked")),
-        FakeFetcher(error=RuntimeError("chrome blocked")),
-        FakeFetcher(error=RuntimeError("ego blocked")),
-        tmp_path,
-        firecrawl_fetcher=configured,
-    )
-    doc = await recovered_service.fetch(AcquisitionRequest(url="https://example.com/hard"))
-    assert doc.acquisition_mode == "firecrawl"
-    assert "Clean Firecrawl Result" in doc.text
-    assert doc.metadata["links"] == ["https://example.com/next"]
-    assert len(doc.metadata["attempts"]) == 3
-
-
-@pytest.mark.asyncio
 async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -300,7 +243,7 @@ async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
 
     import httpx
 
-    from omnisearch.fetchers import FirecrawlFetcher, SafeHttpFetcher
+    from omnisearch.fetchers import SafeHttpFetcher
 
     async def allow_url(_url: str) -> None:
         return None
@@ -330,7 +273,7 @@ async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
 
     browser_guard = FakeFetcher(error=AssertionError("browser must never run"))
     ego_guard = FakeFetcher(error=AssertionError("ego must never run"))
-    firecrawl_guard = FirecrawlFetcher(base_url="http://127.0.0.1:3002")
+    keenable_guard = FakeFetcher(error=AssertionError("keenable must never run"))
 
     for payload in (xxe_bytes, bomb_bytes):
         http = FakeFetcher(
@@ -349,7 +292,7 @@ async def test_ooxml_xxe_and_zip_bomb_raise_policy_error_without_fallback(
             browser_guard,
             ego_guard,
             tmp_path,
-            firecrawl_fetcher=firecrawl_guard,
+            keenable_fetcher=keenable_guard,
         )
         with pytest.raises(FetchPolicyError, match="blocked unsafe OOXML"):
             await service.fetch(AcquisitionRequest(url="https://example.com/payload"))
@@ -500,6 +443,200 @@ async def test_ego_fallback_disabled_skips_ego_after_http_and_chrome_fail(
     with pytest.raises(AcquisitionError, match="http: AcquisitionError: HTTP status 403"):
         await service.fetch(AcquisitionRequest(url="https://example.com/forbidden"))
     assert ego_guard.requests == []
+
+
+@pytest.mark.asyncio
+async def test_keenable_runs_before_browser_and_falls_back_on_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+    http_fail = FakeFetcher(
+        result=FetchedDocument(
+            url="https://example.com/js-app",
+            final_url="https://example.com/js-app",
+            mode=FetchMode.HTTP,
+            status_code=200,
+            content_type="text/html",
+            markdown="",
+            raw_html="<html><body></body></html>",
+        )
+    )
+    keenable_ok = FakeFetcher(
+        result=FetchedDocument(
+            url="https://example.com/js-app",
+            final_url="https://example.com/js-app",
+            mode=FetchMode.KEENABLE,
+            status_code=200,
+            content_type="text/markdown",
+            markdown="# Keenable Fast Path\n\n" + ("Extracted body content. " * 10),
+        )
+    )
+    keenable_ok.is_configured = True
+    chrome_guard = FakeFetcher(error=AssertionError("chrome must not run when keenable succeeds"))
+    service = DocumentAcquisitionService(
+        http_fail,
+        chrome_guard,
+        None,
+        tmp_path,
+        keenable_fetcher=keenable_ok,
+    )
+    doc = await service.fetch(AcquisitionRequest(url="https://example.com/js-app"))
+    assert doc.acquisition_mode == "keenable"
+    assert doc.metadata["extraction_strategy"] == "keenable_markdown"
+    assert chrome_guard.requests == []
+
+    keenable_fail = FakeFetcher(error=RuntimeError("target_paywalled"))
+    keenable_fail.is_configured = True
+    chrome_ok = FakeFetcher(
+        result=FetchedDocument(
+            url="https://example.com/js-app",
+            final_url="https://example.com/js-app",
+            mode=FetchMode.CHROME_MANAGED,
+            status_code=200,
+            content_type="text/html",
+            markdown="# Chrome Fallback\n\n" + ("Rendered body content. " * 10),
+        )
+    )
+    fallback_service = DocumentAcquisitionService(
+        http_fail,
+        chrome_ok,
+        None,
+        tmp_path,
+        keenable_fetcher=keenable_fail,
+    )
+    doc2 = await fallback_service.fetch(AcquisitionRequest(url="https://example.com/js-app"))
+    assert doc2.acquisition_mode == "chrome_managed"
+    assert any("keenable:" in a for a in doc2.metadata["attempts"])
+
+
+@pytest.mark.asyncio
+async def test_agent_reach_vertical_fast_path_and_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+
+    async def fake_read_ok(_exe: str, url: str, *, timeout_seconds: float = 20.0):
+        return (
+            {
+                "title": "V2EX Post",
+                "url": url,
+                "author": "alice",
+                "text": "Detailed V2EX post body and replies. " * 8,
+            },
+            "v2ex-api",
+        )
+
+    monkeypatch.setattr(
+        "omnisearch.providers.api.agent_reach.read_with_agent_reach", fake_read_ok
+    )
+    http_guard = FakeFetcher(error=AssertionError("http must not run on agent_reach hit"))
+    service = DocumentAcquisitionService(
+        http_guard,
+        FakeFetcher(error=AssertionError("chrome must not run")),
+        None,
+        tmp_path,
+        agent_reach_executable="dummy-agent-reach",
+    )
+    doc = await service.fetch(AcquisitionRequest(url="https://www.v2ex.com/t/1268790"))
+    assert doc.acquisition_mode == "agent_reach"
+    assert doc.metadata["agent_reach_backend"] == "v2ex-api"
+    assert http_guard.requests == []
+
+    async def fake_read_fail(_exe: str, _url: str, *, timeout_seconds: float = 20.0):
+        raise RuntimeError("NEED_LOGIN")
+
+    monkeypatch.setattr(
+        "omnisearch.providers.api.agent_reach.read_with_agent_reach", fake_read_fail
+    )
+    http_ok = FakeFetcher(
+        result=FetchedDocument(
+            url="https://www.v2ex.com/t/1268790",
+            final_url="https://www.v2ex.com/t/1268790",
+            mode=FetchMode.HTTP,
+            status_code=200,
+            content_type="text/html",
+            markdown="",
+            raw_html="<main><p>" + ("Fallback HTTP content. " * 10) + "</p></main>",
+        )
+    )
+    fallback_service = DocumentAcquisitionService(
+        http_ok,
+        FakeFetcher(error=AssertionError("chrome must not run")),
+        None,
+        tmp_path,
+        agent_reach_executable="dummy-agent-reach",
+    )
+    doc2 = await fallback_service.fetch(AcquisitionRequest(url="https://www.v2ex.com/t/1268790"))
+    assert doc2.acquisition_mode == "http"
+    assert any("agent_reach:" in a for a in doc2.metadata["attempts"])
+
+
+@pytest.mark.asyncio
+async def test_fetch_batch_coalesces_keenable_and_skips_http_hits(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnisearch.services.acquisition.validate_public_url", lambda _u: _noop())
+    long_text = "Direct HTTP success content. " * 10
+
+    class MixedHttpFetcher(ContentFetcher):
+        async def fetch(self, request: FetchRequest) -> FetchedDocument:
+            if str(request.url).endswith("/ok"):
+                return FetchedDocument(
+                    url=request.url,
+                    final_url=request.url,
+                    mode=FetchMode.HTTP,
+                    status_code=200,
+                    content_type="text/html",
+                    markdown="",
+                    raw_html=f"<main><p>{long_text}</p></main>",
+                )
+            raise RuntimeError("403 forbidden")
+
+    class BatchKeenableFetcher(ContentFetcher):
+        is_configured = True
+
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def fetch(self, request: FetchRequest) -> FetchedDocument:
+            raise AssertionError("fetch_batch should be used instead of single fetch")
+
+        async def fetch_batch(self, urls: list[str], *, timeout_ms: int = 15_000):
+            self.calls.append(list(urls))
+            docs = {
+                u: FetchedDocument(
+                    url=u,
+                    final_url=u,
+                    mode=FetchMode.KEENABLE,
+                    status_code=200,
+                    content_type="text/markdown",
+                    markdown=f"# Batch {u}\n\n" + ("Markdown body content. " * 10),
+                )
+                for u in urls
+            }
+            return docs, {}
+
+    kf = BatchKeenableFetcher()
+    service = DocumentAcquisitionService(
+        MixedHttpFetcher(),
+        FakeFetcher(error=AssertionError("chrome must not run")),
+        None,
+        tmp_path,
+        keenable_fetcher=kf,
+    )
+    results = await service.fetch_batch(
+        [
+            AcquisitionRequest(url="https://example.com/ok"),
+            AcquisitionRequest(url="https://example.com/js1"),
+            AcquisitionRequest(url="https://example.com/js2"),
+        ]
+    )
+    assert kf.calls == [["https://example.com/js1", "https://example.com/js2"]]
+    assert [doc.acquisition_mode for doc, err in results if err is None and doc is not None] == [
+        "http",
+        "keenable",
+        "keenable",
+    ]
 
 
 async def _noop() -> None:

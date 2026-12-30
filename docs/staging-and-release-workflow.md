@@ -91,9 +91,9 @@ node "D:/三喜/Agent工具/ai-engineering-guard/bin/aeg.js" check --mode deep -
   - 新增 `map_site` 工具（REST + MCP + CLI）：结合 `sitemap.xml`（含嵌套 sitemap index）、`robots.txt`、链接发现与关键词相关性排序，与现有 `crawl_site` 组成“先探图、再精抓”组合。
 - **Phase 2：带证据溯源的结构化抽取（`extract_structured`）**
   - 支持传入 JSON Schema / 字段定义，从已抓取与分块的文档中输出结构化 JSON，并为每个字段自动绑定来源 URL、分块偏移与 E1–E5 证据等级。
-- **Phase 3：Tier-5 可选 `FirecrawlFetcher` 外部适配器**
-  - 纯 HTTP 调用（`/v2/scrape`、`/v2/map`），零 AGPL 源码合入；
-  - 严格遵循 `NOT_CONFIGURED` 默认零付费原则：未配置时自动跳过；配置 `OMNISEARCH_FIRECRAWL_BASE_URL` 可挂接本地 `firecrawl-local`；配置 `OMNISEARCH_FIRECRAWL_API_KEY` 则在本机四通道全失败时作为云端终极兜底（后续可按需接入 Alexandria 数据源）。
+- **Phase 3：外部网页加速与中文垂直渠道（原 Firecrawl Tier-5 规划已由以下原生方案替代）**
+  - 原未配置的 Firecrawl Tier-5 占位栈已移除；
+  - 现由原生 **Keenable**（默认免 Key 搜索 `/v1/search/public` + 快速公开网页 Markdown 抓取 `/v1/fetch/public`，填入 `OMNISEARCH_KEENABLE_API_KEY` 自动切换带 Key 独立额度接口）与 **Agent-Reach** 中文垂直渠道（默认启用 `bilibili`、`v2ex` 及垂直 URL 直读；`xiaohongshu`、`xueqiu` 按需开启）承担。
 - **Phase 4：受控页面交互闭环与零摩擦分发体验**
   - 基于现有 `ego-browser` / Patchright 暴露受控的页面交互会话能力（保留登录态、支持点击/展开/翻页/人工接管后再次抽取入库）；
   - 新增 `omnisearch init`（自动探测 Claude Code / Cursor / Windsurf / Gemini CLI / Codex 等客户端，先备份再注入 `omnisearch-mcp` 配置，带 `--dry-run`）与随附 `SKILL.md`。

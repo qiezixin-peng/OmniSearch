@@ -97,8 +97,6 @@ func (a *BrowserAdapter) searchURLs(req domain.SearchRequest) []string {
 			fmt.Sprintf("https://lite.duckduckgo.com/lite/?q=%s", enc),
 			fmt.Sprintf("https://duckduckgo.com/?q=%s&ia=web", enc),
 		}
-	case "brave":
-		return []string{fmt.Sprintf("https://search.brave.com/search?q=%s&source=web&lang=%s", enc, lang)}
 	case "google_scholar":
 		return []string{fmt.Sprintf("https://scholar.google.com/scholar?q=%s&hl=%s&num=20", enc, lang)}
 	case "google_patents":

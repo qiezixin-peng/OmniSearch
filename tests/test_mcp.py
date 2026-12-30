@@ -690,13 +690,13 @@ async def test_mcp_smart_default_source_routing_and_gateway_aliases(
             )
             assert aliased.structured_content["tool_name"] == "search"
 
-        assert recorded[0][1] == ["google", "duckduckgo"]
+        assert recorded[0][1] == ["keenable", "google", "duckduckgo"]
         assert "github" in recorded[1][1]
         assert "arxiv" not in recorded[1][1]
         assert {"openalex", "crossref", "arxiv"} <= set(recorded[2][1])
-        assert recorded[3][1] == ["google", "duckduckgo"]
+        assert recorded[3][1] == ["keenable", "google", "duckduckgo"]
         assert "github" in recorded[4][1]
-        assert recorded[5][1] == ["google", "duckduckgo"]
+        assert recorded[5][1] == ["keenable", "google", "duckduckgo"]
     finally:
         server._runtime = None
         engine.close()

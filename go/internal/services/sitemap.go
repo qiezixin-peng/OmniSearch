@@ -31,13 +31,12 @@ type SiteMapReport struct {
 }
 
 type SiteMapper struct {
-	safeHTTP  *fetchers.SafeHTTPFetcher
-	firecrawl *fetchers.FirecrawlFetcher
-	rust      *rustcore.Client
+	safeHTTP *fetchers.SafeHTTPFetcher
+	rust     *rustcore.Client
 }
 
-func NewSiteMapper(safeHTTP *fetchers.SafeHTTPFetcher, firecrawl *fetchers.FirecrawlFetcher, rust *rustcore.Client) *SiteMapper {
-	return &SiteMapper{safeHTTP: safeHTTP, firecrawl: firecrawl, rust: rust}
+func NewSiteMapper(safeHTTP *fetchers.SafeHTTPFetcher, rust *rustcore.Client) *SiteMapper {
+	return &SiteMapper{safeHTTP: safeHTTP, rust: rust}
 }
 
 func (m *SiteMapper) Map(ctx context.Context, req SiteMapRequest) (SiteMapReport, error) {
@@ -137,14 +136,6 @@ func (m *SiteMapper) Map(ctx context.Context, req SiteMapRequest) (SiteMapReport
 			}
 		} else if err != nil {
 			errs = append(errs, "page_links: "+err.Error())
-		}
-	}
-
-	if len(seen) <= 1 && m.firecrawl.Configured() {
-		if fcLinks, err := m.firecrawl.Map(ctx, req.SeedURL, req.Search, maxURLs); err == nil {
-			for _, l := range fcLinks {
-				addURL(l, "firecrawl")
-			}
 		}
 	}
 

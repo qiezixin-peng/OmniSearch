@@ -103,9 +103,11 @@ func BuildDefaultRegistry() *SourceRegistry {
 	doc := domain.CategoryDocumentation
 	pat := domain.CategoryPatent
 	defs := []domain.SourceDefinition{
-		{SourceID: "brave", DisplayName: "Brave Search", Category: web, Role: domain.RoleDiscovery, Priority: 1, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
+		{SourceID: "keenable", DisplayName: "Keenable", Category: web, Role: domain.RoleDiscovery, Priority: 0, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
+			makeAdapter("keenable", "keenable_api", web, domain.ChannelAPI, "keenable", []string{"web", "news", "documentation"}, false, true, true, 3, domain.ReliabilityPublicAPI),
+		}},
+		{SourceID: "brave", DisplayName: "Brave Search", Category: web, Role: domain.RoleDiscovery, Priority: 1, EnabledByDefault: false, Adapters: []domain.ProviderCapabilities{
 			makeAdapter("brave", "brave_api", web, domain.ChannelAPI, "brave", []string{"web", "news", "images"}, true, true, true, 5, ""),
-			makeAdapter("brave", "brave_browser", web, domain.ChannelBrowser, "patchright_chrome+scrapling_chrome+camoufox+ego_browser", []string{"web", "news", "images"}, false, true, true, 2, ""),
 		}},
 		{SourceID: "google", DisplayName: "Google Search", Category: web, Role: domain.RoleDiscovery, Priority: 0, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
 			makeAdapter("google", "google_chrome", web, domain.ChannelBrowser, "patchright_chrome+scrapling_chrome+ego_browser+camoufox", []string{"web", "news", "images"}, false, true, true, 2, ""),
@@ -163,6 +165,18 @@ func BuildDefaultRegistry() *SourceRegistry {
 		}},
 		{SourceID: "bluesky", DisplayName: "Bluesky", Category: comm, Role: domain.RoleCommunity, Priority: 2, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
 			makeAdapter("bluesky", "bluesky_public_api", comm, domain.ChannelAPI, "atproto_public_api", []string{"post", "author", "conversation"}, false, false, false, 2, ""),
+		}},
+		{SourceID: "bilibili", DisplayName: "Bilibili", Category: comm, Role: domain.RoleSpecialist, Priority: 2, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
+			{SourceID: "bilibili", AdapterID: "bilibili_agent_reach", Category: comm, Channel: domain.ChannelAPI, SupportedLanguages: []string{"*"}, SearchCapabilities: []string{"video", "community", "subtitle"}, SupportsPagination: false, MaxConcurrency: 1, RequiresCredentials: false, Backend: "agent_reach", ReliabilityClass: domain.ReliabilitySourceClient},
+		}},
+		{SourceID: "v2ex", DisplayName: "V2EX", Category: comm, Role: domain.RoleCommunity, Priority: 2, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
+			{SourceID: "v2ex", AdapterID: "v2ex_agent_reach", Category: comm, Channel: domain.ChannelAPI, SupportedLanguages: []string{"*"}, SearchCapabilities: []string{"post", "comment", "community"}, SupportsPagination: false, MaxConcurrency: 1, RequiresCredentials: false, Backend: "agent_reach", ReliabilityClass: domain.ReliabilitySourceClient},
+		}},
+		{SourceID: "xiaohongshu", DisplayName: "Xiaohongshu", Category: comm, Role: domain.RoleCommunity, Priority: 2, EnabledByDefault: false, Adapters: []domain.ProviderCapabilities{
+			{SourceID: "xiaohongshu", AdapterID: "xiaohongshu_agent_reach", Category: comm, Channel: domain.ChannelAPI, SupportedLanguages: []string{"*"}, SearchCapabilities: []string{"post", "comment", "community"}, SupportsPagination: false, MaxConcurrency: 1, RequiresCredentials: false, Backend: "agent_reach", ReliabilityClass: domain.ReliabilitySourceClient},
+		}},
+		{SourceID: "xueqiu", DisplayName: "Xueqiu", Category: comm, Role: domain.RoleCommunity, Priority: 2, EnabledByDefault: false, Adapters: []domain.ProviderCapabilities{
+			{SourceID: "xueqiu", AdapterID: "xueqiu_agent_reach", Category: comm, Channel: domain.ChannelAPI, SupportedLanguages: []string{"*"}, SearchCapabilities: []string{"finance", "post", "stock"}, SupportsPagination: false, MaxConcurrency: 1, RequiresCredentials: false, Backend: "agent_reach", ReliabilityClass: domain.ReliabilitySourceClient},
 		}},
 		{SourceID: "rsshub", DisplayName: "RSSHub", Category: web, Role: domain.RoleSpecialist, Priority: 2, EnabledByDefault: true, Adapters: []domain.ProviderCapabilities{
 			makeAdapter("rsshub", "rsshub_local", web, domain.ChannelAPI, "rsshub_local", []string{"feed", "news", "release", "continuous_monitoring"}, false, false, false, 2, ""),

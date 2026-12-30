@@ -6,9 +6,10 @@
 
 | 优先级 | 来源 | 类别 | 首选通道 | 备用通道 |
 |---|---|---|---|---|
-| P0 | Brave Search | 综合网页 | API | — |
-| P0 | Google Search | 综合网页 | ego-browser | 独立代理托管 Chrome |
+| P0 | Keenable | 综合网页 | API（默认免 Key，可配 Key 扩容） | 公开网页快速 Markdown 抓取 |
+| P0 | Google Search | 综合网页 | ego-browser / 托管 Chrome | 独立代理托管 Chrome |
 | P0 | DuckDuckGo | 综合网页 | Scrapling HTTP（Lite） | ego-browser / 托管 Chrome |
+| P1 | Brave Search | 综合网页 | API（仅配置密钥时启用） | — |
 | P0 | GitHub | 代码 | REST API | ego-browser |
 | P0 | arXiv | 学术 | API | — |
 | P0 | Crossref | 学术元数据 | API | — |
@@ -23,7 +24,11 @@
 | P1 | Europe PMC | 生物医学论文与全文线索 | API | — |
 | P1 | RSSHub | 持续订阅、站点更新与非标准 feed | 本机 RSSHub | — |
 | P1 | Internet Archive | 历史资料与存档媒体 | Advanced Search API | — |
-| P1 | YouTube | 官方频道、演讲与演示 | Data API（需密钥） | — |
+| P1 | YouTube | 官方频道、演讲与演示 | Data API（需密钥） / yt-dlp | 浏览器回退 |
+| P2 | Bilibili | 中文视频与社区 | Agent-Reach (`bili-cli`) | 浏览器回退 |
+| P2 | V2EX | 中文技术社区 | Agent-Reach (`v2ex-api`) | 浏览器回退 |
+| P2 | Xiaohongshu | 中文社区笔记（按需启用） | Agent-Reach (`opencli`) | — |
+| P2 | Xueqiu | 金融行情与社区（按需启用） | Agent-Reach (`tencent`/`xueqiu-api`) | — |
 | P2 | GitLab | 代码 | API | — |
 | P2 | CORE | 论文与全文 | API | — |
 | P2 | Bluesky | 开放社交网络的一手帖子 | Public AT Protocol API | — |

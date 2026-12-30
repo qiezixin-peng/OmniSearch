@@ -207,6 +207,7 @@ func (s *ResearchExecutionService) execute(ctx context.Context, researchID strin
 			resp := s.search.Search(qctx, domain.QuickSearchCommand{
 				Query:               qv.Query,
 				Sources:             qv.Sources,
+				StrictWait:          true,
 				Language:            qv.Language,
 				MaxResultsPerSource: task.Budget.MaxResultsPerSource,
 			})
@@ -346,7 +347,8 @@ type Runtime struct {
 	Sidecar     *fetchers.StealthSidecarClient
 	Ego         *fetchers.EgoBrowserFetcher
 	SafeHTTP    *fetchers.SafeHTTPFetcher
-	Firecrawl   *fetchers.FirecrawlFetcher
+	Keenable       *fetchers.KeenableFetcher
+	AgentReachBin  string
 	Registry    *providers.SourceRegistry
 	Repository  *storage.ResearchRepository
 	Documents   *storage.DocumentRepository
@@ -402,7 +404,13 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 	)
 	ego := fetchers.NewEgoBrowserFetcher(settings.EgoScriptDir, settings.EgoBrowserBinary, job)
 	safeHTTP := fetchers.NewSafeHTTPFetcher()
-	firecrawl := fetchers.NewFirecrawlFetcher(settings.FirecrawlBaseURL, settings.FirecrawlAPIKey, settings.FirecrawlTimeoutSeconds)
+	keenableFetcher := fetchers.NewKeenableFetcher(
+		settings.KeenableEnabled && settings.KeenableFetchEnabled,
+		settings.KeenableAPIKey,
+		settings.KeenableBaseURL,
+		settings.KeenableAppTitle,
+		settings.KeenableTimeoutSeconds,
+	)
 
 	repo := storage.NewResearchRepository(db, rustClient)
 	_ = repo.ReconcileCancelledQueries(ctx)
@@ -415,6 +423,7 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 	openAlex := providers.NewOpenAlexAdapter(settings.OpenAlexAPIKey, settings.PoliteEmail)
 	crossref := providers.NewCrossrefAdapter(settings.PoliteEmail)
 	proxyResolver := proxy.ProxyURL
+	keenableFetcher.SetFallbackProxy(proxyResolver)
 	bDeps := providers.BrowserDeps{
 		Rust: rustClient, Sidecar: sidecar, Ego: ego, SafeHTTP: safeHTTP,
 		Proxy: proxy, ProfileRoot: settings.ChromeUserDataDir, EgoFallback: settings.EgoFallbackEnabled,
@@ -422,10 +431,9 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 	scholarDeps := bDeps
 	scholarDeps.IndexFallback = crossref
 
-	braveBrowser := providers.NewBrowserAdapter("brave", "brave_browser", domain.CategoryWeb, "web_page", []string{"web"}, 0, bDeps)
-	var braveAdapter providers.ProviderAdapter = braveBrowser
-	if settings.BraveSearchAPIKey != "" {
-		braveAdapter = providers.NewBraveAPIAdapter(settings.BraveSearchAPIKey, braveBrowser)
+	braveAdapter := providers.NewBraveAPIAdapter(settings.BraveSearchAPIKey, nil)
+	if def, err := reg.Get("brave"); err == nil {
+		def.EnabledByDefault = settings.BraveSearchAPIKey != ""
 	}
 	redditBrowser := providers.NewBrowserAdapter("reddit", "reddit_browser", domain.CategoryCommunity, "post", []string{"post", "community"}, 0, bDeps)
 	var redditAdapter providers.ProviderAdapter = redditBrowser
@@ -444,7 +452,22 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		ytAdapter = providers.NewYouTubeDataAPIAdapter(settings.YouTubeAPIKey, ytDlp)
 	}
 
+	agentReachBin := ""
+	if settings.AgentReachEnabled {
+		agentReachBin = providers.DiscoverAgentReach(settings.AgentReachBinary)
+	}
+	keenableAdapter := providers.NewKeenableAdapter(
+		settings.KeenableEnabled,
+		settings.KeenableAPIKey,
+		settings.KeenableBaseURL,
+		settings.KeenableAppTitle,
+		settings.KeenableTimeoutSeconds,
+		proxyResolver,
+	)
+	v2exAdapter := providers.NewAgentReachAdapter("v2ex", "v2ex_agent_reach", "v2ex", "post", []string{"post", "comment", "community"}, settings.AgentReachEnabled, agentReachBin, job)
+	v2exAdapter.SetV2EXFallback(keenableAdapter)
 	adapters := []providers.ProviderAdapter{
+		keenableAdapter,
 		providers.NewGitHubAdapter(settings.GitHubToken, proxyResolver),
 		providers.NewArxivAdapter(openAlex, proxyResolver),
 		crossref,
@@ -455,6 +478,10 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		providers.NewCoreAdapter(settings.CoreAPIKey),
 		xAdapter,
 		providers.NewBlueskyAdapter(),
+		providers.NewAgentReachAdapter("bilibili", "bilibili_agent_reach", "bilibili", "video", []string{"video", "community", "subtitle"}, settings.AgentReachEnabled, agentReachBin, job),
+		v2exAdapter,
+		providers.NewAgentReachAdapter("xiaohongshu", "xiaohongshu_agent_reach", "xiaohongshu", "post", []string{"post", "comment", "community"}, settings.AgentReachEnabled, agentReachBin, job),
+		providers.NewAgentReachAdapter("xueqiu", "xueqiu_agent_reach", "xueqiu", "post", []string{"finance", "post", "stock"}, settings.AgentReachEnabled, agentReachBin, job),
 		providers.NewHackerNewsAdapter(),
 		providers.NewHuggingFaceAdapter(),
 		providers.NewEuropePmcAdapter(),
@@ -481,8 +508,11 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 		settings.SearchAPITimeoutSeconds, settings.SearchBrowserTimeoutSeconds,
 		settings.SearchCacheTTLSeconds, settings.SearchCacheMaxEntries, settings.BrowserGlobalConcurrency,
 	)
-	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, firecrawl, rustClient, filepath.Join(settings.ChromeUserDataDir, "acquisition"), settings.EgoFallbackEnabled)
-	mapper := NewSiteMapper(safeHTTP, firecrawl, rustClient)
+	searchSvc.SetFastTailTimeout(time.Duration(settings.SearchFastTailSeconds * float64(time.Second)))
+	acqSvc := NewDocumentAcquisitionService(safeHTTP, sidecar, ego, rustClient, filepath.Join(settings.ChromeUserDataDir, "acquisition"), settings.EgoFallbackEnabled)
+	acqSvc.SetKeenableFetcher(keenableFetcher)
+	acqSvc.SetAgentReach(agentReachBin, job)
+	mapper := NewSiteMapper(safeHTTP, rustClient)
 	crawler := NewSiteCrawler(acqSvc, docs)
 	extractor := NewStructuredExtractionService(acqSvc, docs, rustClient, NewModelGateway(settings.ModelBaseURL, settings.ModelName, settings.ModelAPIKey))
 	interactor := NewPageInteractionService(ego, sidecar, docs, rustClient, settings.ChromeUserDataDir, settings.EgoFallbackEnabled)
@@ -490,7 +520,7 @@ func BuildRuntime(ctx context.Context, settings config.Settings) (*Runtime, erro
 
 	return &Runtime{
 		Settings: settings, Job: job, DB: db, Rust: rustClient, Proxy: proxy,
-		Sidecar: sidecar, Ego: ego, SafeHTTP: safeHTTP, Firecrawl: firecrawl,
+		Sidecar: sidecar, Ego: ego, SafeHTTP: safeHTTP, Keenable: keenableFetcher, AgentReachBin: agentReachBin,
 		Registry: reg, Repository: repo, Documents: docs, Telemetry: telemetry,
 		Jobs: jobs, Maintenance: maint, Search: searchSvc, Acquisition: acqSvc,
 		SiteMapper: mapper, Crawler: crawler, Extractor: extractor,
@@ -510,7 +540,15 @@ func (r *Runtime) RuntimeDiagnostics() map[string]any {
 		"sticky_proxy":    r.Proxy.Diagnostics(),
 		"doh_cache":       security.DoHCacheStats(),
 		"search_cache":    r.Search.cacheDiagnostics(),
-		"firecrawl":       map[string]any{"configured": r.Firecrawl.Configured(), "target": r.Firecrawl.TargetKind()},
+		"keenable": map[string]any{
+			"configured":    r.Settings.KeenableEnabled,
+			"keyed":         r.Settings.KeenableAPIKey != "",
+			"fetch_enabled": r.Keenable.Configured(),
+		},
+		"agent_reach": map[string]any{
+			"configured": r.AgentReachBin != "",
+			"binary":     r.AgentReachBin,
+		},
 		"ego_browser":     map[string]any{"available": r.Ego.Available()},
 	}
 }

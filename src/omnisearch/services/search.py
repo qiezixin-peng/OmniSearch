@@ -53,6 +53,7 @@ class MultiSourceSearchService:
         *,
         api_timeout_seconds: float = 20.0,
         browser_timeout_seconds: float = 40.0,
+        fast_tail_seconds: float = 4.0,
         cache_ttl_seconds: float = 900.0,
         cache_max_entries: int = 2048,
         browser_max_concurrency: int = 2,
@@ -71,6 +72,7 @@ class MultiSourceSearchService:
         self._states = {source_id: _SourceState() for source_id in self._adapters}
         self.api_timeout_seconds = api_timeout_seconds
         self.browser_timeout_seconds = browser_timeout_seconds
+        self.fast_tail_seconds = max(0.0, fast_tail_seconds)
         self.cache_ttl_seconds = cache_ttl_seconds
         self.cache_max_entries = cache_max_entries
         self._attempt_recorder = attempt_recorder
@@ -79,6 +81,7 @@ class MultiSourceSearchService:
         self._inflight: dict[
             tuple, asyncio.Task[tuple[list[SearchResult], SourceFailure | None]]
         ] = {}
+        self._inflight_waiters: dict[tuple, int] = {}
         self._cache_lock = asyncio.Lock()
 
     def seed_persistent_health(
@@ -124,6 +127,9 @@ class MultiSourceSearchService:
 
     @staticmethod
     def _is_configured(adapter: ProviderAdapter) -> bool:
+        explicit = getattr(adapter, "is_configured", None)
+        if isinstance(explicit, bool):
+            return explicit
         return not adapter.capabilities.requires_credentials or any(
             bool(getattr(adapter, name, None))
             for name in ("api_key", "token", "bearer_token", "client_id")
@@ -156,8 +162,18 @@ class MultiSourceSearchService:
             ]
             if eligible:
                 sources = eligible
-        tasks = [self._search_one(source_id, command) for source_id in sources]
-        outcomes = await asyncio.gather(*tasks)
+        is_browser_flags = [
+            (adapter := self._adapters.get(source_id)) is not None
+            and adapter.capabilities.channel is Channel.BROWSER
+            for source_id in sources
+        ]
+        has_api = any(not flag for flag in is_browser_flags)
+        has_browser = any(is_browser_flags)
+        if not command.strict_wait and self.fast_tail_seconds > 0 and has_api and has_browser:
+            outcomes = await self._search_with_fast_tail(sources, is_browser_flags, command)
+        else:
+            tasks = [self._search_one(source_id, command) for source_id in sources]
+            outcomes = await asyncio.gather(*tasks)
         records: list[SearchResult] = []
         failures: list[SourceFailure] = []
         for source_records, failure in outcomes:
@@ -169,6 +185,74 @@ class MultiSourceSearchService:
             results=self.merge_records(records),
             failures=failures,
         )
+
+    async def _search_with_fast_tail(
+        self,
+        sources: list[str],
+        is_browser_flags: list[bool],
+        command: QuickSearchCommand,
+    ) -> list[tuple[list[SearchResult], SourceFailure | None]]:
+        outcomes: list[tuple[list[SearchResult], SourceFailure | None] | None] = [None] * len(
+            sources
+        )
+        task_to_idx: dict[asyncio.Task[tuple[list[SearchResult], SourceFailure | None]], int] = {}
+        pending: set[asyncio.Task[tuple[list[SearchResult], SourceFailure | None]]] = set()
+        for idx, source_id in enumerate(sources):
+            task = asyncio.create_task(self._search_one(source_id, command))
+            task_to_idx[task] = idx
+            pending.add(task)
+        pending_browsers = sum(1 for flag in is_browser_flags if flag)
+        api_results_count = 0
+        api_threshold = min(5, max(1, command.max_results_per_source))
+        tail_deadline: float | None = None
+
+        while pending:
+            wait_timeout: float | None = None
+            if tail_deadline is not None:
+                wait_timeout = max(0.0, tail_deadline - monotonic())
+            done, pending = await asyncio.wait(
+                pending, timeout=wait_timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            for task in done:
+                idx = task_to_idx[task]
+                res = task.result()
+                outcomes[idx] = res
+                if is_browser_flags[idx]:
+                    pending_browsers -= 1
+                else:
+                    api_results_count += len(res[0])
+            if (
+                tail_deadline is None
+                and api_results_count >= api_threshold
+                and pending_browsers > 0
+            ):
+                tail_deadline = monotonic() + self.fast_tail_seconds
+
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                idx = task_to_idx[task]
+                sid = sources[idx]
+                adapter = self._adapters.get(sid)
+                adapter_id = adapter.capabilities.adapter_id if adapter is not None else sid
+                outcomes[idx] = (
+                    [],
+                    SourceFailure(
+                        source_id=sid,
+                        adapter_id=adapter_id,
+                        code="FAST_TAIL_SKIPPED",
+                        message=(
+                            "skipped slow browser source after fast API results arrived "
+                            "within tail budget"
+                        ),
+                        retryable=True,
+                    ),
+                )
+        return [item if item is not None else ([], None) for item in outcomes]
 
     async def _search_one(
         self, source_id: str, command: QuickSearchCommand
@@ -202,13 +286,28 @@ class MultiSourceSearchService:
             if task is None:
                 task = asyncio.create_task(self._search_uncached(source_id, command, adapter))
                 self._inflight[key] = task
+            self._inflight_waiters[key] = self._inflight_waiters.get(key, 0) + 1
+        cancelled = False
         try:
             outcome = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if task.done():
-                async with self._cache_lock:
-                    if self._inflight.get(key) is task:
+            should_cancel_task = False
+            async with self._cache_lock:
+                remaining = self._inflight_waiters.get(key, 1) - 1
+                if remaining <= 0:
+                    self._inflight_waiters.pop(key, None)
+                    if cancelled and not task.done():
+                        should_cancel_task = True
+                    if self._inflight.get(key) is task and (task.done() or should_cancel_task):
                         self._inflight.pop(key, None)
+                else:
+                    self._inflight_waiters[key] = remaining
+            if should_cancel_task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         records, failure = outcome
         if (failure is None or records) and self.cache_ttl_seconds > 0:
             async with self._cache_lock:

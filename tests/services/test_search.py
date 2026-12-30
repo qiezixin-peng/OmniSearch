@@ -522,30 +522,38 @@ def test_extract_site_hosts_and_select_default_sources() -> None:
     assert extract_site_hosts("site:item.jd.com/100012.html 机械键盘") == ["item.jd.com"]
     assert extract_site_hosts("ruff", domain="https://GitHub.com/astral-sh/ruff") == ["github.com"]
 
-    assert select_default_sources("site:item.jd.com 机械键盘 价格") == ["google", "duckduckgo"]
+    assert select_default_sources("site:item.jd.com 机械键盘 价格") == [
+        "keenable",
+        "google",
+        "duckduckgo",
+    ]
     assert select_default_sources("site:github.com/astral-sh/ruff") == [
         "github",
+        "keenable",
         "google",
         "duckduckgo",
     ]
     assert select_default_sources("site:arxiv.org/abs/1706.03762") == [
         "arxiv",
+        "keenable",
         "google",
         "duckduckgo",
     ]
     assert select_default_sources("astral-sh/ruff python linter") == [
+        "keenable",
         "google",
         "duckduckgo",
         "github",
     ]
     assert select_default_sources("audio watermark detection paper") == [
+        "keenable",
         "google",
         "duckduckgo",
         "openalex",
         "crossref",
         "arxiv",
     ]
-    assert select_default_sources("机械键盘 价格 推荐") == ["google", "duckduckgo"]
+    assert select_default_sources("机械键盘 价格 推荐") == ["keenable", "google", "duckduckgo"]
 
 
 @pytest.mark.asyncio
@@ -673,3 +681,144 @@ async def test_rewrite_query_for_native_source_and_service_rewriting() -> None:
     )
     assert seen_queries["google"] == ["site:github.com/astral-sh/ruff"]
     assert seen_queries["github"] == ["astral-sh/ruff"]
+
+
+@pytest.mark.asyncio
+async def test_fast_tail_skips_slow_browser_without_tripping_circuit() -> None:
+    class DelayedAdapter(FakeAdapter):
+        def __init__(self, source_id: str, delay: float, results: list[SearchResult]) -> None:
+            super().__init__(source_id, results=results)
+            self.delay = delay
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            await asyncio.sleep(self.delay)
+            for item in self.results:
+                yield item
+
+    class DelayedBrowser(FakeBrowserAdapter):
+        def __init__(self, source_id: str, delay: float, results: list[SearchResult]) -> None:
+            super().__init__(source_id, results=results)
+            self.delay = delay
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            await asyncio.sleep(self.delay)
+            for item in self.results:
+                yield item
+
+    api_results = [
+        SearchResult(
+            source_id="keenable",
+            adapter_id="keenable_api",
+            channel=Channel.API,
+            result_type="web_page",
+            title=f"r{i}",
+            url=f"https://example.org/k/{i}",
+        )
+        for i in range(5)
+    ]
+    browser_results = [
+        SearchResult(
+            source_id="google",
+            adapter_id="google_browser",
+            channel=Channel.BROWSER,
+            result_type="web_page",
+            title="g1",
+            url="https://example.org/g/1",
+        )
+    ]
+    service = MultiSourceSearchService(
+        [
+            DelayedAdapter("keenable", 0.01, api_results),
+            DelayedBrowser("google", 0.6, browser_results),
+        ],
+        fast_tail_seconds=0.05,
+        cache_ttl_seconds=0,
+    )
+    started = monotonic()
+    response = await service.search(
+        QuickSearchCommand(
+            query="tail test", sources=["keenable", "google"], max_results_per_source=5
+        )
+    )
+    elapsed = monotonic() - started
+    assert elapsed < 0.4
+    assert len(response.results) == 5
+    assert len(response.failures) == 1
+    assert response.failures[0].code == "FAST_TAIL_SKIPPED"
+    assert response.failures[0].source_id == "google"
+    google_health = {h.source_id: h for h in await service.health()}["google"]
+    assert not google_health.circuit_open
+    assert google_health.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_fast_tail_respects_strict_wait_and_browser_only() -> None:
+    class DelayedAdapter(FakeAdapter):
+        def __init__(self, source_id: str, delay: float, results: list[SearchResult]) -> None:
+            super().__init__(source_id, results=results)
+            self.delay = delay
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            await asyncio.sleep(self.delay)
+            for item in self.results:
+                yield item
+
+    class DelayedBrowser(FakeBrowserAdapter):
+        def __init__(self, source_id: str, delay: float, results: list[SearchResult]) -> None:
+            super().__init__(source_id, results=results)
+            self.delay = delay
+
+        async def search(self, request: SearchRequest) -> AsyncIterator[SearchResult]:
+            await asyncio.sleep(self.delay)
+            for item in self.results:
+                yield item
+
+    api_results = [
+        SearchResult(
+            source_id="keenable",
+            adapter_id="keenable_api",
+            channel=Channel.API,
+            result_type="web_page",
+            title=f"r{i}",
+            url=f"https://example.org/k2/{i}",
+        )
+        for i in range(5)
+    ]
+    browser_results = [
+        SearchResult(
+            source_id="google",
+            adapter_id="google_browser",
+            channel=Channel.BROWSER,
+            result_type="web_page",
+            title="g1",
+            url="https://example.org/g2/1",
+        )
+    ]
+    service = MultiSourceSearchService(
+        [
+            DelayedAdapter("keenable", 0.01, api_results),
+            DelayedBrowser("google", 0.12, browser_results),
+        ],
+        fast_tail_seconds=0.03,
+        cache_ttl_seconds=0,
+    )
+    strict = await service.search(
+        QuickSearchCommand(
+            query="strict test",
+            sources=["keenable", "google"],
+            max_results_per_source=5,
+            strict_wait=True,
+        )
+    )
+    assert len(strict.results) == 6
+    assert strict.failures == []
+
+    browser_only = await service.search(
+        QuickSearchCommand(
+            query="browser only",
+            sources=["google"],
+            max_results_per_source=5,
+        )
+    )
+    assert len(browser_only.results) == 1
+    assert browser_only.failures == []

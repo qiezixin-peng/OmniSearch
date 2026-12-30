@@ -71,6 +71,26 @@ def _core_web_sources() -> list[SourceDefinition]:
     web = SourceCategory.WEB
     return [
         _source(
+            "keenable",
+            "Keenable",
+            web,
+            SourceRole.DISCOVERY,
+            0,
+            _adapter(
+                "keenable",
+                "keenable_api",
+                web,
+                Channel.API,
+                backend="keenable",
+                capabilities={"web", "news", "documentation"},
+                credentials=False,
+                date_filter=True,
+                domain_filter=True,
+                concurrency=3,
+                reliability=AdapterReliability.PUBLIC_API,
+            ),
+        ),
+        _source(
             "brave",
             "Brave Search",
             web,
@@ -88,16 +108,7 @@ def _core_web_sources() -> list[SourceDefinition]:
                 domain_filter=True,
                 concurrency=5,
             ),
-            _adapter(
-                "brave",
-                "brave_browser",
-                web,
-                Channel.BROWSER,
-                backend="patchright_chrome+scrapling_chrome+camoufox+ego_browser",
-                capabilities={"web", "news", "images"},
-                date_filter=True,
-                domain_filter=True,
-            ),
+            enabled_by_default=False,
         ),
         _source(
             "google",

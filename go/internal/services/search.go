@@ -45,6 +45,7 @@ type MultiSourceSearchService struct {
 	browserSem          chan struct{}
 	apiTimeout          time.Duration
 	browserTimeout      time.Duration
+	fastTailTimeout     time.Duration
 	cacheTTL            time.Duration
 	cacheMaxEntries     int
 	rust                *rustcore.Client
@@ -79,6 +80,7 @@ func NewMultiSourceSearchService(
 		browserSem:          make(chan struct{}, browserMaxConcurrency),
 		apiTimeout:          time.Duration(apiTimeoutSec * float64(time.Second)),
 		browserTimeout:      time.Duration(browserTimeoutSec * float64(time.Second)),
+		fastTailTimeout:     4 * time.Second,
 		cacheTTL:            time.Duration(cacheTTLSec * float64(time.Second)),
 		cacheMaxEntries:     cacheMaxEntries,
 		rust:                rust,
@@ -107,6 +109,13 @@ func NewMultiSourceSearchService(
 		}
 	}
 	return s
+}
+
+func (s *MultiSourceSearchService) SetFastTailTimeout(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.fastTailTimeout = d
 }
 
 func (s *MultiSourceSearchService) ConfiguredSources() []string {
@@ -193,10 +202,10 @@ func fallbackSelectDefaultSources(query string, configured []string) []string {
 	for _, c := range configured {
 		set[c] = true
 	}
-	cand := []string{"google", "duckduckgo", "github", "openalex", "crossref", "arxiv"}
+	cand := []string{"keenable", "google", "duckduckgo", "github", "openalex", "crossref", "arxiv"}
 	q := strings.ToLower(query)
 	if !strings.Contains(q, "github") && !strings.Contains(q, "code") && !strings.Contains(q, "开源") && !strings.Contains(q, "python") && !strings.Contains(q, "rust") && !strings.Contains(q, "go") {
-		cand = []string{"google", "duckduckgo", "wikipedia"}
+		cand = []string{"keenable", "google", "duckduckgo", "wikipedia"}
 	}
 	out := []string{}
 	for _, id := range cand {
@@ -254,15 +263,124 @@ func (s *MultiSourceSearchService) Search(ctx context.Context, cmd domain.QuickS
 	}
 
 	outcomes := make([]searchOutcome, len(sources))
-	var wg sync.WaitGroup
+	hasAPI, hasBrowser := false, false
+	isBrowserIdx := make([]bool, len(sources))
 	for i, sid := range sources {
-		wg.Add(1)
-		go func(idx int, sourceID string) {
-			defer wg.Done()
-			outcomes[idx] = s.searchOne(ctx, sourceID, cmd)
-		}(i, sid)
+		if a, ok := s.adapters[sid]; ok {
+			if a.Capabilities().Channel == domain.ChannelBrowser {
+				hasBrowser = true
+				isBrowserIdx[i] = true
+			} else {
+				hasAPI = true
+			}
+		}
 	}
-	wg.Wait()
+
+	if !cmd.StrictWait && s.fastTailTimeout > 0 && hasAPI && hasBrowser {
+		type indexedOutcome struct {
+			idx       int
+			isBrowser bool
+			outcome   searchOutcome
+		}
+		browserCtx, cancelBrowsers := context.WithCancel(ctx)
+		defer cancelBrowsers()
+		doneCh := make(chan indexedOutcome, len(sources))
+		for i, sid := range sources {
+			runCtx := ctx
+			if isBrowserIdx[i] {
+				runCtx = browserCtx
+			}
+			go func(idx int, sourceID string, isBrowser bool, c context.Context) {
+				oc := s.searchOne(c, sourceID, cmd)
+				doneCh <- indexedOutcome{idx: idx, isBrowser: isBrowser, outcome: oc}
+			}(i, sid, isBrowserIdx[i], runCtx)
+		}
+
+		completed := make([]bool, len(sources))
+		remaining := len(sources)
+		pendingBrowsers := 0
+		for _, b := range isBrowserIdx {
+			if b {
+				pendingBrowsers++
+			}
+		}
+		apiResultsCount := 0
+		apiThreshold := min(5, max(1, cmd.MaxResultsPerSource))
+		var tailTimer *time.Timer
+		var tailCh <-chan time.Time
+		defer func() {
+			if tailTimer != nil {
+				tailTimer.Stop()
+			}
+		}()
+
+		tailExpired := false
+		for remaining > 0 && !tailExpired {
+			select {
+			case res := <-doneCh:
+				completed[res.idx] = true
+				outcomes[res.idx] = res.outcome
+				remaining--
+				if res.isBrowser {
+					pendingBrowsers--
+				} else {
+					apiResultsCount += len(res.outcome.records)
+				}
+				if tailTimer == nil && apiResultsCount >= apiThreshold && pendingBrowsers > 0 {
+					tailTimer = time.NewTimer(s.fastTailTimeout)
+					tailCh = tailTimer.C
+				}
+			case <-tailCh:
+				tailExpired = true
+				cancelBrowsers()
+			}
+		}
+
+		if tailExpired {
+			drainTimer := time.NewTimer(150 * time.Millisecond)
+		drainLoop:
+			for remaining > 0 {
+				select {
+				case res := <-doneCh:
+					if !res.isBrowser || res.outcome.failure == nil || res.outcome.failure.Code != "CANCELLED" {
+						completed[res.idx] = true
+						outcomes[res.idx] = res.outcome
+					}
+					remaining--
+				case <-drainTimer.C:
+					break drainLoop
+				}
+			}
+			drainTimer.Stop()
+			for i, sid := range sources {
+				if isBrowserIdx[i] && (!completed[i] || (outcomes[i].failure != nil && outcomes[i].failure.Code == "CANCELLED")) {
+					adapterID := sid
+					if a, ok := s.adapters[sid]; ok {
+						adapterID = a.Capabilities().AdapterID
+					}
+					outcomes[i] = searchOutcome{
+						failure: &domain.SourceFailure{
+							SourceID:  sid,
+							AdapterID: adapterID,
+							Code:      "FAST_TAIL_SKIPPED",
+							Message:   "skipped slow browser source after fast API results arrived within tail budget",
+							Retryable: true,
+						},
+					}
+				}
+			}
+		}
+	} else {
+		var wg sync.WaitGroup
+		for i, sid := range sources {
+			wg.Add(1)
+			go func(idx int, sourceID string) {
+				defer wg.Done()
+				outcomes[idx] = s.searchOne(ctx, sourceID, cmd)
+			}(i, sid)
+		}
+		wg.Wait()
+	}
 
 	all := []domain.SearchResult{}
 	keys := []string{}

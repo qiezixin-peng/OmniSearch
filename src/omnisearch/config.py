@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     sidecar_disabled: bool = False
     sidecar_python: str = ""
     ytdlp_binary: str = ""
+    agent_reach_enabled: bool = True
+    agent_reach_binary: str = ""
     ego_browser_binary: str = ""
     service_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
@@ -76,14 +78,18 @@ class Settings(BaseSettings):
     mihomo_executable: Path = Path("C:/Program Files/Clash Verge/verge-mihomo.exe")
     search_api_timeout_seconds: float = Field(default=20.0, gt=0)
     search_browser_timeout_seconds: float = Field(default=35.0, gt=0)
+    search_fast_tail_seconds: float = Field(default=4.0, ge=0.0, le=60.0)
     browser_global_concurrency: int = Field(default=2, ge=1, le=8)
     search_cache_ttl_seconds: float = Field(default=900.0, ge=0)
     search_cache_max_entries: int = Field(default=2048, ge=1, le=100000)
     research_query_concurrency: int = Field(default=8, ge=1, le=64)
     acquisition_concurrency: int = Field(default=6, ge=1, le=32)
-    firecrawl_base_url: str | None = None
-    firecrawl_api_key: SecretStr | None = None
-    firecrawl_timeout_seconds: float = Field(default=30.0, gt=0, le=180)
+    keenable_enabled: bool = True
+    keenable_api_key: SecretStr | None = None
+    keenable_base_url: str = "https://api.keenable.ai"
+    keenable_app_title: str = "OmniSearch"
+    keenable_fetch_enabled: bool = True
+    keenable_timeout_seconds: float = Field(default=15.0, gt=0, le=180)
 
 
 @lru_cache

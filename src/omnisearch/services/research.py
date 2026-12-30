@@ -134,6 +134,7 @@ class ResearchExecutionService:
                         sources=query.sources,
                         language=query.language,
                         max_results_per_source=task.budget.max_results_per_source,
+                        strict_wait=True,
                     )
                 )
                 self.repository.persist_search_response(query.id, response)

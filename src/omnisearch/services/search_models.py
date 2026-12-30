@@ -29,6 +29,10 @@ NATIVE_SOURCE_HOSTS: dict[str, tuple[str, ...]] = {
     "youtube": ("youtube.com", "youtu.be"),
     "x": ("x.com", "twitter.com"),
     "bluesky": ("bsky.app",),
+    "bilibili": ("bilibili.com", "b23.tv"),
+    "v2ex": ("v2ex.com",),
+    "xiaohongshu": ("xiaohongshu.com", "xhslink.com"),
+    "xueqiu": ("xueqiu.com",),
 }
 
 _SITE_TOKEN_RE = re.compile(r"(^|[\s(\"'\[<])site:([^\s\"')\]>]+)", re.IGNORECASE)
@@ -75,9 +79,9 @@ def select_default_sources(
             for source_id, hosts in NATIVE_SOURCE_HOSTS.items()
             if any(h == nh or h.endswith(f".{nh}") for h in site_hosts for nh in hosts)
         ]
-        chosen = list(dict.fromkeys([*native_matches, "google", "duckduckgo"]))
+        chosen = list(dict.fromkeys([*native_matches, "keenable", "google", "duckduckgo"]))
     else:
-        chosen = ["google", "duckduckgo"]
+        chosen = ["keenable", "google", "duckduckgo"]
         analyzer = HeuristicQueryAnalyzer()
         cats = analyzer.categories(query)
         if analyzer.needs_code_sources(query) or SourceCategory.CODE in cats:
@@ -174,6 +178,7 @@ class QuickSearchCommand(StrictModel):
     language: str | None = None
     max_results_per_source: int = Field(default=10, ge=1, le=100)
     domain: str | None = None
+    strict_wait: bool = Field(default=False, exclude=True)
 
 
 class SourceFailure(StrictModel):

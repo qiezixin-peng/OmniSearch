@@ -15,7 +15,7 @@ _TRACKING_PARAMS = frozenset({"fbclid", "gclid", "ref", "source"})
 _SITEMAP_DIRECTIVE_RE = re.compile(r"^\s*sitemap:\s*(\S+)\s*$", re.IGNORECASE | re.MULTILINE)
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CJK_SEGMENT_RE = re.compile(r"[\u4e00-\u9fff]+")
-UrlSource = Literal["seed", "sitemap", "page_link", "firecrawl"]
+UrlSource = Literal["seed", "sitemap", "page_link"]
 DiscoveredEntry = tuple[UrlSource, str | None]
 
 
@@ -32,7 +32,7 @@ class SiteMapRequest(StrictModel):
 
 class MappedUrl(StrictModel):
     url: HttpUrl
-    source: Literal["seed", "sitemap", "page_link", "firecrawl"]
+    source: Literal["seed", "sitemap", "page_link"]
     lastmod: str | None = None
     relevance_score: float = Field(default=0.0, ge=0.0, le=1.0)
 
@@ -115,13 +115,8 @@ def _score_url(url: str, search: str | None) -> float:
 class SiteMapper:
     """Fast site URL discovery combining robots.txt, XML sitemaps, and page links."""
 
-    def __init__(
-        self,
-        http_fetcher: ContentFetcher,
-        firecrawl_fetcher: Any | None = None,
-    ) -> None:
+    def __init__(self, http_fetcher: ContentFetcher) -> None:
         self.http_fetcher = http_fetcher
-        self.firecrawl_fetcher = firecrawl_fetcher
 
     async def map(self, command: SiteMapRequest) -> SiteMapReport:
         seed = _canonicalize_url(str(command.seed_url)) or str(command.seed_url)
@@ -154,33 +149,6 @@ class SiteMapper:
                 seed_host,
                 command.include_subdomains,
             )
-
-        if (
-            len(discovered) <= 1
-            and self.firecrawl_fetcher is not None
-            and getattr(self.firecrawl_fetcher, "is_configured", False)
-            and callable(getattr(self.firecrawl_fetcher, "map_urls", None))
-        ):
-            try:
-                fc_urls = await self.firecrawl_fetcher.map_urls(
-                    seed,
-                    search=command.search,
-                    limit=command.max_urls,
-                    include_subdomains=command.include_subdomains,
-                )
-                for candidate in fc_urls:
-                    self._record(
-                        discovered,
-                        candidate,
-                        "firecrawl",
-                        None,
-                        seed_host,
-                        command.include_subdomains,
-                    )
-            except UnsafeUrlError:
-                raise
-            except Exception:
-                pass
 
         skipped_by_robots = 0
         candidates: list[tuple[int, MappedUrl]] = []
@@ -369,7 +337,7 @@ class SiteMapper:
         cls,
         discovered: dict[str, DiscoveredEntry],
         raw_url: str,
-        source: Literal["seed", "sitemap", "page_link", "firecrawl"],
+        source: Literal["seed", "sitemap", "page_link"],
         lastmod: str | None,
         seed_host: str,
         include_subdomains: bool,

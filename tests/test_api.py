@@ -254,7 +254,7 @@ def test_api_search_uses_smart_default_sources_when_omitted(tmp_path, monkeypatc
             "/v1/search", json={"query": "site:item.jd.com 机械键盘", "sources": ["arxiv"]}
         )
         assert explicit.status_code == 200
-        assert recorded == [["google", "duckduckgo"], ["arxiv"]]
+        assert recorded == [["keenable", "google", "duckduckgo"], ["arxiv"]]
     get_settings.cache_clear()
 
 
@@ -287,7 +287,7 @@ def test_settings_and_runtime_disable_background_ego_fallback_by_default(
             if hasattr(target, "ego_fallback_enabled"):
                 assert target.ego_fallback_enabled is False
                 checked += 1
-        assert checked == 8
+        assert checked == 7
     finally:
         engine.close()
         get_settings.cache_clear()

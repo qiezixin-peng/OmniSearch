@@ -46,10 +46,12 @@ Full 模式请先切回 Python。恢复数据库快照会丢失快照后的写�
 
 - 研究任务、子问题、依赖、查询、搜索计划、结果和事件的数据契约；
 - 可审计的研究任务状态机；
+- Keenable 独立网页索引 API（默认免 Key，可配免费 `OMNISEARCH_KEENABLE_API_KEY` 获独立额度）与快速公开网页 Markdown 抓取；原 Firecrawl Tier-5 占位通道已移除；
+- Agent-Reach 中文垂直社区接入：默认启用 Bilibili（`bilibili`）与 V2EX（`v2ex`），小红书（`xiaohongshu`）与雪球（`xueqiu`）按需启用，支持垂直链接快速读取；
 - Google、DuckDuckGo、Google Scholar 的 Patchright Chrome、Scrapling、Camoufox 与
   ego-browser 自动降级链；Google 系列的托管浏览器回退使用独立的粘性代理会话；
 - GitHub、arXiv、Crossref、OpenAlex、Semantic Scholar、Stack Exchange、GitLab、Reddit、
-  CORE、Brave 的真实 API Adapter（需要密钥的来源会明确报告 `NOT_CONFIGURED`）；
+  CORE、Brave（仅在配置 `OMNISEARCH_BRAVE_SEARCH_API_KEY` 时启用，`brave_browser` 抓取适配器已移除）的真实 API Adapter（需要密钥的来源会明确报告 `NOT_CONFIGURED`）；
 - X（API 或授权浏览器）、Bluesky、Hacker News、Hugging Face、Europe PMC、RSSHub、
   Internet Archive 与 YouTube 等高增益专业来源；
 - 启发式及可选模型驱动的问题拆解、动态多语言查询和来源规划；
@@ -88,10 +90,11 @@ Camoufox仍作为独立内核灾备保留。
 YouTube 在没有 Data API 密钥时使用维护活跃的 `yt-dlp` 搜索提取器；Reddit 使用 PRAW，
 并且只有配置 Reddit OAuth 应用凭证后才进入自动选源。
 
-默认搜索池已登记 Google、DuckDuckGo、Brave、GitHub、arXiv、Crossref、OpenAlex、
-Semantic Scholar、Google Scholar、Stack Exchange、Reddit、GitLab、CORE、RSSHub 和 Google
-Patents。搜索规划器按子问题类别选择多个独立来源，详情见
-[docs/search-pool.md](docs/search-pool.md)。
+默认搜索池已登记 Keenable、Google、DuckDuckGo、GitHub、arXiv、Crossref、OpenAlex、
+Google Scholar、Stack Exchange、Bilibili、V2EX、GitLab、CORE、RSSHub、Internet Archive、
+Wikipedia、MDN、YouTube、Bluesky、Hacker News、Hugging Face、Europe PMC 和 Google Patents；
+Brave（仅限 API Key）、Semantic Scholar、Reddit、X、小红书和雪球保持按需启用。搜索规划器按
+子问题类别选择多个独立来源，详情见 [docs/search-pool.md](docs/search-pool.md)。
 
 默认策略不购买搜索额度，也不要求绑定付款方式。需要凭据的 Provider 在未配置时会明确
 报告不可用，并由免费公开 API、浏览器搜索或其他索引来源补位。

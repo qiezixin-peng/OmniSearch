@@ -31,8 +31,15 @@ def _build_binaries(tmp_path_factory: pytest.TempPathFactory) -> None:
     CLI_BIN = output / ("omnisearch" + suffix)
     crate = REPO_ROOT / "rust" / "omnisearch-core"
     subprocess.run(["cargo", "build", "--locked"], cwd=crate, check=True)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    RUST_CORE_BIN = crate / target / "debug" / ("omnisearch-core" + suffix)
+    meta = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=crate,
+            text=True,
+            encoding="utf-8",
+        )
+    )
+    RUST_CORE_BIN = Path(meta["target_directory"]) / "debug" / ("omnisearch-core" + suffix)
     for binary in (DAEMON_BIN, CLI_BIN):
         subprocess.run(["go", "build", "-o", str(binary), "./cmd/" + binary.stem],
                        cwd=REPO_ROOT / "go", check=True)

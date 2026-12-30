@@ -1,4 +1,5 @@
 from omnisearch.providers.api.academic import ArxivAdapter, CrossrefAdapter, OpenAlexAdapter
+from omnisearch.providers.api.agent_reach import AgentReachAdapter
 from omnisearch.providers.api.brave import BraveSearchAdapter
 from omnisearch.providers.api.discovery import (
     BlueskyAdapter,
@@ -15,6 +16,7 @@ from omnisearch.providers.api.discovery_media import (
 )
 from omnisearch.providers.api.documentation import MdnDocsAdapter, WikipediaAdapter
 from omnisearch.providers.api.github import GitHubSearchAdapter
+from omnisearch.providers.api.keenable import KeenableSearchAdapter
 from omnisearch.providers.api.more import (
     CoreAdapter,
     GitLabAdapter,
@@ -26,6 +28,7 @@ from omnisearch.providers.api.more import (
 from omnisearch.providers.api.rsshub import RssHubAdapter
 
 __all__ = [
+    "AgentReachAdapter",
     "ArxivAdapter",
     "BraveSearchAdapter",
     "BlueskyAdapter",
@@ -38,6 +41,7 @@ __all__ = [
     "HackerNewsAdapter",
     "HuggingFaceAdapter",
     "InternetArchiveAdapter",
+    "KeenableSearchAdapter",
     "MdnDocsAdapter",
     "OpenAlexAdapter",
     "PrawRedditAdapter",

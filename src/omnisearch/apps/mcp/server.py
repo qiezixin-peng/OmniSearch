@@ -260,6 +260,7 @@ def evaluate_search_quality(
 async def fetch_page(
     url: str,
     use_browser_fallback: bool = True,
+    use_keenable_fallback: bool = True,
     solve_cloudflare: bool = True,
     respect_robots_txt: bool = True,
 ) -> dict[str, Any]:
@@ -273,8 +274,11 @@ async def fetch_page(
     try:
         document = await engine.acquisition.fetch(
             AcquisitionRequest(
-                url=url, use_browser_fallback=use_browser_fallback,
-                solve_cloudflare=solve_cloudflare, respect_robots_txt=respect_robots_txt,
+                url=url,
+                use_browser_fallback=use_browser_fallback,
+                use_keenable_fallback=use_keenable_fallback,
+                solve_cloudflare=solve_cloudflare,
+                respect_robots_txt=respect_robots_txt,
             )
         )
     except (ValidationError, FetchPolicyError, AcquisitionError, UnsafeUrlError) as error:
@@ -285,12 +289,16 @@ async def fetch_page(
 
 @mcp.tool(description="Fetch and persist several public pages or PDFs concurrently.")
 async def fetch_batch(
-    urls: list[str], use_browser_fallback: bool = True, solve_cloudflare: bool = True
+    urls: list[str],
+    use_browser_fallback: bool = True,
+    use_keenable_fallback: bool = True,
+    solve_cloudflare: bool = True,
 ) -> list[dict[str, Any]]:
     return await fetch_urls_batch(
         runtime(),
         urls,
         use_browser_fallback=use_browser_fallback,
+        use_keenable_fallback=use_keenable_fallback,
         solve_cloudflare=solve_cloudflare,
     )
 
